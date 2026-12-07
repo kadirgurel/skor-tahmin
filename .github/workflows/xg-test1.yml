@@ -1,0 +1,424 @@
+name: xG testi
+
+# Odds API kredisi harcamaz. Sonuç depoda testler/xg_ozet.md dosyasına yazılır.
+# Son N maçın xG değeri, oranların üstüne tahmin isabetini artırıyor mu? Sonuç: çalıştırmanın Özet (Summary) sayfası.
+on:
+  push:
+    paths: [".github/workflows/xg-test.yml"]   # dosya güncellenince kendiliğinden çalışır
+  workflow_dispatch:
+    inputs:
+      son_n:
+        description: "Kaç maçlık form (xG ortalaması)"
+        default: "10"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Paketler
+        run: pip install -q numpy pandas scipy statsmodels requests
+
+      - name: Veri önbelleği (football-data + xGTables)
+        uses: actions/cache@v4
+        with:
+          path: xgveri
+          key: xgveri2-${{ github.run_id }}
+          restore-keys: xgveri2-
+
+      - name: Test kodunu yaz
+        run: |
+          cat > xg_test.py <<'PYEOF'
+          """xG testi: son 10 maçın xG'si oranlara bir şey katıyor mu?
+
+          Veri: football-data.co.uk (Bet365 1X2 ve 2.5 Alt/Üst oranları, skor) + Understat (maç bazında xG).
+          Ligler: Premier Lig, La Liga, Bundesliga, Serie A, Ligue 1 (Understat'ta olanlar).
+          Eğitim: 2018-19 .. 2022-23   Test: 2023-24 .. 2025-26 (şu ana kadar oynananlar)
+
+          Modeller (her biri ev ve deplasman golü için ayrı Poisson regresyonu, test döneminde ölçülür):
+            oran        : oranlardan bulunan beklenen goller, olduğu gibi
+            oran_kal    : oranların beklenen golü, eğitimde kalibre (adil kıyas tabanı)
+            oran_xg     : oran_kal + son 10 maç xG (atılan) ve xGA (yenen)
+            oran_gol    : oran_kal + son 10 maç gerçek gol (atılan/yenen)  -> xG'nin gole üstünlüğü var mı
+            sadece_xg   : oransız, yalnız son 10 maç xG/xGA                 -> xG tek başına ne kadar güçlü
+          Ölçüler: skor log-olabilirliği, MS isabeti, MS ile uyumlu tahmin skoru isabeti, ilk 3 skor, 2.5 Alt/Üst isabeti, 1X2 RPS.
+
+          Ortam: VERI (indirme/önbellek klasörü, varsayılan 'xgveri'), SON_N (varsayılan 10), CIKTI (özet markdown dosyası).
+          """
+          import os, re, io, json, sys, time, difflib
+          from datetime import datetime, timedelta
+          import numpy as np, pandas as pd, requests
+          from scipy.stats import poisson
+          from scipy.spatial import cKDTree
+          import statsmodels.api as sm
+
+          VERI = os.environ.get("VERI", "xgveri")
+          SON_N = int(os.environ.get("SON_N", 10))
+          CIKTI = os.environ.get("CIKTI", "xg_ozet.md")
+          LIG = {"E0": "EPL", "SP1": "La_liga", "D1": "Bundesliga", "I1": "Serie_A", "F1": "Ligue_1"}
+          LIG_AD = {"E0": "Premier Lig", "SP1": "La Liga", "D1": "Bundesliga", "I1": "Serie A", "F1": "Ligue 1"}
+          YILLAR = list(range(2017, 2026))          # 2017 = 2017-18 (yalnız geçmiş form için), test 2023..2025
+          EGITIM = range(2018, 2023)
+          TEST = range(2023, 2026)
+          UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
+          os.makedirs(VERI, exist_ok=True)
+
+
+          def log(*a):
+              print(*a, file=sys.stderr, flush=True)
+
+
+          # ------------------------------------------------------------------ indirme
+          def fd_sezon(kod, yil):
+              yol = f"{VERI}/fd_{kod}_{yil}.csv"
+              if not os.path.exists(yol):
+                  s = f"{yil % 100:02d}{(yil + 1) % 100:02d}"
+                  r = requests.get(f"https://www.football-data.co.uk/mmz4281/{s}/{kod}.csv", headers=UA, timeout=60)
+                  r.raise_for_status()
+                  open(yol, "wb").write(r.content)
+              d = pd.read_csv(yol, encoding="latin-1", on_bad_lines="skip")
+              d = d.dropna(subset=["HomeTeam", "AwayTeam", "FTHG", "FTAG"])
+              ust = "B365>2.5" if "B365>2.5" in d else ("BbMx>2.5" if "BbMx>2.5" in d else None)
+              alt = "B365<2.5" if "B365<2.5" in d else ("BbMx<2.5" if "BbMx<2.5" in d else None)
+              out = pd.DataFrame({
+                  "kod": kod, "yil": yil,
+                  "tarih": pd.to_datetime(d["Date"], dayfirst=True, errors="coerce"),
+                  "ev": d["HomeTeam"].astype(str), "dep": d["AwayTeam"].astype(str),
+                  "hg": d["FTHG"].astype(int), "ag": d["FTAG"].astype(int),
+                  "o1": pd.to_numeric(d.get("B365H"), errors="coerce"), "oX": pd.to_numeric(d.get("B365D"), errors="coerce"),
+                  "o2": pd.to_numeric(d.get("B365A"), errors="coerce"),
+                  "oU": pd.to_numeric(d[ust], errors="coerce") if ust else np.nan,
+                  "oA": pd.to_numeric(d[alt], errors="coerce") if alt else np.nan})
+              return out.dropna(subset=["tarih"])
+
+
+          def _gomulu(html):
+              m = re.search(r"datesData\s*=\s*JSON\.parse\('(.*?)'\)", html)
+              return json.loads(m.group(1).encode().decode("unicode_escape")) if m else None
+
+
+          def _wayback(lig, yil):
+              """Understat kapalıyken: Wayback Machine'deki arşiv kopyası (sayfaya gömülü datesData). En geç, dolu kopya seçilir."""
+              url = f"understat.com/league/{lig}/{yil}"
+              for deneme in range(3):
+                  try:
+                      r = requests.get("https://web.archive.org/cdx/search/cdx", params={"url": url, "output": "json",
+                                       "filter": "statuscode:200", "fl": "timestamp,length", "collapse": "digest"}, headers=UA, timeout=90)
+                      satir = r.json()[1:]
+                      break
+                  except Exception as e:
+                      log("wayback cdx", lig, yil, e); time.sleep(5 * (deneme + 1)); satir = []
+              # bakım sayfası küçük (~3 KB sıkıştırılmış); gerçek sayfa çok daha büyük. Sezon bitiminden sonraki ilk kopyalar tercih.
+              adaylar = sorted([(t, int(l)) for t, l in satir if l.isdigit() and int(l) > 20000], key=lambda x: x[0], reverse=True)
+              bitis = f"{yil + 1}0701"
+              sirali = [x for x in reversed(adaylar) if x[0] >= bitis][:3] + [x for x in adaylar if x[0] < bitis][:3]
+              for t, _ in sirali:
+                  for deneme in range(3):
+                      try:
+                          h = requests.get(f"https://web.archive.org/web/{t}id_/https://{url}", headers=UA, timeout=120)
+                          v = _gomulu(h.text)
+                          if v:
+                              log("wayback", lig, yil, t, len(v))
+                              return v
+                          break
+                      except Exception as e:
+                          log("wayback", lig, yil, t, e); time.sleep(5 * (deneme + 1))
+              return None
+
+
+          def understat_sezon(lig, yil):
+              yol = f"{VERI}/us_{lig}_{yil}.json"
+              if os.path.exists(yol):
+                  return json.load(open(yol))
+              veri = None
+              if not _CANLI_KAPALI:
+                  try:                                                  # canlı site (soccerdata yolu): ana sayfa çerezi + JSON API
+                      s = requests.Session(); s.headers.update(UA)
+                      s.get("https://understat.com", timeout=30)
+                      r = s.get(f"https://understat.com/getLeagueData/{lig}/{yil}", headers={"X-Requested-With": "XMLHttpRequest"}, timeout=30)
+                      veri = json.loads(r.content).get("dates")
+                  except Exception:
+                      veri = None
+                  if not veri:
+                      _CANLI_KAPALI.append(1); log("Understat canlı sitesi veri vermiyor (bakımda olabilir); Wayback arşivi kullanılacak")
+              if not veri:
+                  veri = _wayback(lig, yil)
+              if not veri:
+                  raise RuntimeError(f"Understat verisi ne canlı sitede ne Wayback arşivinde bulundu: {lig} {yil}")
+              json.dump(veri, open(yol, "w"))
+              return veri
+
+
+          _CANLI_KAPALI = []
+          KAYNAK = set()
+
+
+          XGT = {"E0": "epl", "SP1": "la-liga", "D1": "bundesliga", "I1": "serie-a", "F1": "ligue-1"}
+
+
+          def _skor(x):
+              m = re.match(r"\s*(\d+)\s*[-–:]\s*(\d+)", str(x))
+              return (int(m.group(1)), int(m.group(2))) if m else (None, None)
+
+
+          def xgtables_df(kod, yil):
+              """xGTables (Understat arşivi, 2017/18–2025/26): one row per match. Sütunlar: date, home, away, score, home_xg, away_xg,
+              home_published_xg, away_published_xg ... Understat'ın yayımladığı xG (published) varsa o, yoksa home_xg kullanılır."""
+              yol = f"{VERI}/xgt_{kod}_{yil}.csv"
+              if not os.path.exists(yol):
+                  r = requests.get(f"https://www.xgtables.io/history/{XGT[kod]}/{yil}/fixtures.csv", headers=UA, timeout=60)
+                  r.raise_for_status()
+                  if b"," not in r.content[:200]:
+                      raise RuntimeError(f"CSV değil: {r.text[:120]}")
+                  open(yol, "wb").write(r.content)
+              d = pd.read_csv(yol)
+              sk = d["score"].map(_skor)
+              xh = pd.to_numeric(d.get("home_published_xg"), errors="coerce").fillna(pd.to_numeric(d["home_xg"], errors="coerce"))
+              xa = pd.to_numeric(d.get("away_published_xg"), errors="coerce").fillna(pd.to_numeric(d["away_xg"], errors="coerce"))
+              out = pd.DataFrame({"kod": kod, "yil": yil, "zaman": pd.to_datetime(d["date"], errors="coerce", utc=True).dt.tz_localize(None),
+                                  "uev": d["home"].astype(str), "udep": d["away"].astype(str),
+                                  "hg": [a for a, _ in sk], "ag": [b for _, b in sk], "xh": xh, "xa": xa})
+              out = out.dropna(subset=["zaman", "hg", "ag", "xh", "xa"])
+              out[["hg", "ag"]] = out[["hg", "ag"]].astype(int)
+              return out
+
+
+          def understat_df(kod, yil):  # yedek: Understat canlı / Wayback
+              rows = []
+              for m in understat_sezon(LIG[kod], yil):
+                  if not m.get("isResult"):
+                      continue
+                  rows.append({"kod": kod, "yil": yil, "zaman": pd.to_datetime(m["datetime"]),
+                               "uev": m["h"]["title"], "udep": m["a"]["title"],
+                               "hg": int(m["goals"]["h"]), "ag": int(m["goals"]["a"]),
+                               "xh": float(m["xG"]["h"]), "xa": float(m["xG"]["a"])})
+              return pd.DataFrame(rows)
+
+
+          # ------------------------------------------------------------------ form (son N maç, maçtan önce)
+          def form_ekle(us):
+              """Her Understat maçı için iki takımın maçtan önceki son N lig maçının ortalamaları (sezonlar arası devam eder)."""
+              uz = pd.concat([
+                  pd.DataFrame({"i": us.index, "rol": "ev", "takim": us.kod + "|" + us.uev, "zaman": us.zaman, "xf": us.xh, "xa": us.xa, "gf": us.hg, "ga": us.ag}),
+                  pd.DataFrame({"i": us.index, "rol": "dep", "takim": us.kod + "|" + us.udep, "zaman": us.zaman, "xf": us.xa, "xa": us.xh, "gf": us.ag, "ga": us.hg}),
+              ]).sort_values(["takim", "zaman"])
+              g = uz.groupby("takim")
+              for c in ("xf", "xa", "gf", "ga"):
+                  uz[c + "_f"] = g[c].transform(lambda s: s.shift(1).rolling(SON_N, min_periods=5).mean())
+              us = us.copy()
+              for rol in ("ev", "dep"):
+                  r = uz[uz.rol == rol].set_index("i")
+                  for c in ("xf", "xa", "gf", "ga"):
+                      us[f"{rol}_{c}"] = r[c + "_f"].reindex(us.index)
+              return us
+
+
+          # ------------------------------------------------------------------ eşleştirme: aynı lig, ±1 gün, aynı skor, en benzer adlar
+          def norm(s):
+              s = s.lower()
+              for a, b in (("manchester", "man"), ("united", "utd"), ("saint", "st"), ("borussia", ""), ("fc ", ""), (" fc", ""),
+                           ("athletic club", "ath bilbao"), ("atletico", "ath"), ("real ", ""), ("wolverhampton wanderers", "wolves"),
+                           ("paris saint germain", "paris sg"), ("bayer ", ""), ("1. ", ""), ("ac ", ""), ("as ", "")):
+                  s = s.replace(a, b)
+              return re.sub(r"[^a-z0-9]", "", s)
+
+
+          def eslestir(fd, us):
+              us = us.copy(); us["gun"] = us.zaman.dt.normalize()
+              idx = {k: g for k, g in us.groupby(["kod", "hg", "ag"])}
+              secilen = []
+              for r in fd.itertuples():
+                  g = idx.get((r.kod, r.hg, r.ag))
+                  if g is None:
+                      secilen.append(-1); continue
+                  g = g[(g.gun - r.tarih).abs() <= pd.Timedelta(days=1)]
+                  if not len(g):
+                      secilen.append(-1); continue
+                  a, b = norm(r.ev), norm(r.dep)
+                  puan = [difflib.SequenceMatcher(None, a, norm(x)).ratio() + difflib.SequenceMatcher(None, b, norm(y)).ratio()
+                          for x, y in zip(g.uev, g.udep)]
+                  j = int(np.argmax(puan))
+                  secilen.append(g.index[j] if puan[j] >= 0.9 else -1)
+              fd = fd.copy(); fd["ui"] = secilen
+              return fd
+
+
+          # ------------------------------------------------------------------ oranlardan beklenen gol (Poisson ızgarası)
+          G = np.arange(11)
+          _L = np.arange(0.15, 4.01, 0.01)
+          _LL, _MM = [a.ravel() for a in np.meshgrid(_L, _L, indexing="ij")]
+          _PH, _PA = poisson.pmf(G[None, :], _LL[:, None]), poisson.pmf(G[None, :], _MM[:, None])
+          _X, _Y = np.meshgrid(G, G, indexing="ij")
+          _J = _PH[:, :, None] * _PA[:, None, :]
+          _P1, _P2, _PO = (_J * (_X > _Y)).sum((1, 2)), (_J * (_X < _Y)).sum((1, 2)), (_J * (_X + _Y > 2)).sum((1, 2))
+          _T = cKDTree(np.c_[_P1, _P2, _PO])
+          del _J
+
+
+          def oran_gol(d):
+              q = np.c_[1 / d.o1, 1 / d.oX, 1 / d.o2]; q = q / q.sum(1, keepdims=True)
+              po = (1 / d.oU) / (1 / d.oU + 1 / d.oA)
+              _, i = _T.query(np.c_[q[:, 0], q[:, 2], po])
+              return _LL[i], _MM[i], q
+
+
+          # ------------------------------------------------------------------ ölçüm
+          def olc(lam, mu, hg, ag):
+              PH, PA = poisson.pmf(G[None, :], lam[:, None]), poisson.pmf(G[None, :], mu[:, None])
+              M = PH[:, :, None] * PA[:, None, :]
+              M = M / M.sum((1, 2), keepdims=True)
+              n = len(lam); hgc, agc = np.minimum(hg, 10), np.minimum(ag, 10)
+              ll = np.log(np.maximum(M[np.arange(n), hgc, agc], 1e-12)).mean()
+              p = np.c_[(M * (_X > _Y)).sum((1, 2)), (M * (_X == _Y)).sum((1, 2)), (M * (_X < _Y)).sum((1, 2))]
+              gy = np.where(hg > ag, 0, np.where(hg == ag, 1, 2))
+              ms = p.argmax(1)
+              yon = np.where(_X > _Y, 0, np.where(_X == _Y, 1, 2)).ravel()
+              F = M.reshape(n, -1)
+              tah = np.where(yon[None, :] == ms[:, None], F, -1).argmax(1)
+              y = hgc * 11 + agc
+              ilk3 = (np.argsort(-F, 1)[:, :3] == y[:, None]).any(1)
+              pu = (F * ((_X + _Y) > 2).ravel()).sum(1)
+              au = ((pu > 0.5) == (hg + ag > 2)).mean()
+              oh = np.eye(3)[gy]
+              rps = (((np.cumsum(p, 1) - np.cumsum(oh, 1))[:, :2]) ** 2).sum(1).mean() / 2
+              return {"logL": ll, "MS": (ms == gy).mean(), "skor": (tah == y).mean(), "ilk3": ilk3.mean(), "2.5 A/Ü": au, "RPS": rps}
+
+
+          def glm(X, y):
+              return sm.GLM(y, sm.add_constant(X, has_constant="add"), family=sm.families.Poisson()).fit()
+
+
+          def main():
+              fds, uss, us_hata = [], [], 0
+              for kod in LIG:
+                  for yil in YILLAR:
+                      if us_hata < 6 or uss:
+                          try:
+                              u = xgtables_df(kod, yil); KAYNAK.add("xGTables")
+                          except Exception as e:
+                              log("xGTables HATA", kod, yil, e)
+                              try:
+                                  u = understat_df(kod, yil); KAYNAK.add("Understat/Wayback")
+                              except Exception as e2:
+                                  u = None; us_hata += 1; log("understat HATA", kod, yil, e2)
+                          if u is not None and len(u):
+                              uss.append(u); log("xG", kod, yil, len(u))
+                      if yil >= 2018:
+                          try:
+                              f = fd_sezon(kod, yil); fds.append(f); log("football-data", kod, yil, len(f))
+                          except Exception as e:
+                              log("football-data HATA", kod, yil, e)
+              if not uss or not fds:
+                  md = ("# xG testi yapılamadı\n\n" + ("xG verisi indirilemedi (xGTables, Understat ve Wayback denendi). " if not uss else "")
+                        + ("football-data verisi indirilemedi." if not fds else "") + "\n\nAyrıntı için çalıştırma kaydına bak.")
+                  open(CIKTI, "w").write(md); print(md); sys.exit(1)
+              us = form_ekle(pd.concat(uss, ignore_index=True))
+              fd = pd.concat(fds, ignore_index=True).dropna(subset=["o1", "oX", "o2", "oU", "oA"])
+              fd = eslestir(fd, us)
+              esl = (fd.ui >= 0).mean()
+              fd = fd[fd.ui >= 0]
+              f = us.loc[fd.ui.values, ["ev_xf", "ev_xa", "dep_xf", "dep_xa", "ev_gf", "ev_ga", "dep_gf", "dep_ga"]].set_index(fd.index)
+              d = pd.concat([fd, f], axis=1).dropna()
+              for c in ("ev_gf", "ev_ga", "dep_gf", "dep_ga"):
+                  d[c] = d[c].clip(lower=0.2)                           # gol ortalaması 0 olabilir; log için alt sınır
+              d["lam"], d["mu"], _ = oran_gol(d)
+              tr, te = d[d.yil.isin(EGITIM)], d[d.yil.isin(TEST)]
+              log(f"eşleşme %{esl*100:.1f} · eğitim {len(tr)} · test {len(te)}")
+
+              L = np.log
+              ozell = {
+                  "oran_kal": (lambda x: np.c_[L(x.lam)], lambda x: np.c_[L(x.mu)]),
+                  "oran_xg": (lambda x: np.c_[L(x.lam), L(x.ev_xf), L(x.dep_xa)], lambda x: np.c_[L(x.mu), L(x.dep_xf), L(x.ev_xa)]),
+                  "oran_gol": (lambda x: np.c_[L(x.lam), L(x.ev_gf), L(x.dep_ga)], lambda x: np.c_[L(x.mu), L(x.dep_gf), L(x.ev_ga)]),
+                  "sadece_xg": (lambda x: np.c_[L(x.ev_xf), L(x.dep_xa)], lambda x: np.c_[L(x.dep_xf), L(x.ev_xa)]),
+              }
+              sonuc = {"oran": olc(te.lam.values, te.mu.values, te.hg.values, te.ag.values)}
+              katsayi = {}
+              for ad, (fe, fa) in ozell.items():
+                  me, ma = glm(fe(tr), tr.hg.values), glm(fa(tr), tr.ag.values)
+                  le = me.predict(sm.add_constant(fe(te), has_constant="add"))
+                  la = ma.predict(sm.add_constant(fa(te), has_constant="add"))
+                  sonuc[ad] = olc(np.asarray(le), np.asarray(la), te.hg.values, te.ag.values)
+                  katsayi[ad] = (np.round(me.params, 3).tolist(), np.round(me.pvalues, 4).tolist())
+
+              # lig bazında oran_kal vs oran_xg
+              lig_tab = []
+              me0, ma0 = glm(ozell["oran_kal"][0](tr), tr.hg.values), glm(ozell["oran_kal"][1](tr), tr.ag.values)
+              me1, ma1 = glm(ozell["oran_xg"][0](tr), tr.hg.values), glm(ozell["oran_xg"][1](tr), tr.ag.values)
+              for kod, g in te.groupby("kod"):
+                  r = []
+                  for me, ma, k in ((me0, ma0, "oran_kal"), (me1, ma1, "oran_xg")):
+                      fe, fa = ozell[k]
+                      r.append(olc(np.asarray(me.predict(sm.add_constant(fe(g), has_constant="add"))),
+                                   np.asarray(ma.predict(sm.add_constant(fa(g), has_constant="add"))), g.hg.values, g.ag.values))
+                  lig_tab.append((LIG_AD[kod], len(g), r[0], r[1]))
+
+              # özet
+              tab = pd.DataFrame(sonuc).T
+              pct = lambda v: f"%{v*100:.2f}".replace(".", ",")
+              s = [f"# xG testi (son {SON_N} maç)", "",
+                   f"Eşleşen maç oranı %{esl*100:.1f}. Eğitim 2018-23: **{len(tr)}** maç, test 2023-26: **{len(te)}** maç "
+                   f"(5 büyük lig, Bet365 oranları, Understat xG; kaynak: {', '.join(sorted(KAYNAK))}).", "",
+                   "| Model | Skor logL ↑ | MS ↑ | Tahmin skoru ↑ | İlk 3 skor ↑ | 2.5 A/Ü ↑ | RPS ↓ |", "|---|---|---|---|---|---|---|"]
+              for k, r in tab.iterrows():
+                  s.append(f"| {k} | {r.logL:.4f} | {pct(r.MS)} | {pct(r.skor)} | {pct(r.ilk3)} | {pct(r['2.5 A/Ü'])} | {r.RPS:.4f} |")
+              b, x = sonuc["oran_kal"], sonuc["oran_xg"]
+              fark = x["logL"] - b["logL"]
+              s += ["", "## Karar", "",
+                    f"oran_xg − oran_kal: logL **{fark:+.4f}**, MS **{(x['MS']-b['MS'])*100:+.2f}** puan, "
+                    f"tahmin skoru **{(x['skor']-b['skor'])*100:+.2f}** puan, RPS **{x['RPS']-b['RPS']:+.4f}**.", "",
+                    ("xG **işe yarıyor**: test döneminde oranlara anlamlı bilgi ekledi." if fark > 0.002 and x["RPS"] < b["RPS"] - 0.0003
+                     else "xG **anlamlı katkı vermedi**: oranlar bu bilgiyi zaten içeriyor (fark gürültü düzeyinde)."), "",
+                    "## Lig bazında (oran_kal → oran_xg)", "", "| Lig | Test maç | logL | MS | Tahmin skoru |", "|---|---|---|---|---|"]
+              for ad, n, r0, r1 in lig_tab:
+                  s.append(f"| {ad} | {n} | {r0['logL']:.4f} → {r1['logL']:.4f} | {pct(r0['MS'])} → {pct(r1['MS'])} | {pct(r0['skor'])} → {pct(r1['skor'])} |")
+              s += ["", "## Katsayılar (ev golü modeli: sabit, log oran golü, log xG/gol, log rakip xGA/gol; parantez p değeri)", ""]
+              for k, (c, p) in katsayi.items():
+                  s.append(f"- {k}: " + ", ".join(f"{a} ({b_})" for a, b_ in zip(c, p)))
+              s += ["", "Not: skorlar burada basit Poisson ile hesaplandı (uygulamadaki COM-Poisson değil); kıyas aynı model üzerinde olduğu için adil."]
+              md = "\n".join(s)
+              open(CIKTI, "w").write(md)
+              print(md)
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+
+      - name: Testi çalıştır
+        env:
+          SON_N: ${{ inputs.son_n || '10' }}
+          VERI: xgveri
+          CIKTI: xg_ozet.md
+        run: |
+          set -o pipefail
+          python xg_test.py 2>&1 | tee xg_kayit.txt
+          cat xg_ozet.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Özeti sakla
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xg-ozet
+          path: xg_ozet.md
+          if-no-files-found: ignore
+
+      - name: Sonucu depoya yaz (testler/)
+        if: always()
+        run: |
+          git clone -q --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" depo
+          mkdir -p depo/testler
+          { [ -f xg_ozet.md ] && cat xg_ozet.md || echo "# xG testi: özet üretilemedi"; echo; echo '## Kayıt (son 60 satır)'; echo '```'; tail -n 60 xg_kayit.txt 2>/dev/null; echo '```'; } > depo/testler/xg_ozet.md
+          cd depo
+          git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add testler/xg_ozet.md
+          git commit -qm "xG testi sonucu $(date -u +%F' '%H:%M)" || exit 0
+          for i in 1 2 3; do git pull -q --rebase && git push -q && break; sleep 5; done
