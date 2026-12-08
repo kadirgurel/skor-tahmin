@@ -1,0 +1,2253 @@
+name: Skor tahmin
+
+# Elle çalıştırma: oran alır, tahmin üretir. Oranlar: lig maçlarında football-data'nın ücretsiz Bet365 oranları; UEFA ve eksik
+# kalan maçlarda ESPN (ücretsiz), o da yoksa The Odds API (kredi). 'yakın maçlar' güncel oranı The Odds API'den alır.
+# Zamanlanmış çalıştırma: 15 dakikada bir SADECE sonuçları işler (ESPN + football-data, ücretsiz; kredi harcamaz).
+on:
+  workflow_dispatch:
+    inputs:
+      kapsam:
+        description: "bugün = bugünün maçları. bugün ve yarın = yarın da. yakın maçlar = sadece 3 saat içinde başlayanların oranını The Odds API'den tazeler (az kredi). sadece sonuçlar = kredi harcamadan İY ve MS sonuçlarını işler"
+        type: choice
+        options:
+          - bugün
+          - bugün ve yarın
+          - yakın maçlar (3 saat)
+          - sadece sonuçlar (ücretsiz)
+        default: bugün
+      ligler:
+        description: "1. ve 2. ligler = 13 lig + 3 UEFA kupası. sadece 1. ligler = 8 lig + 3 UEFA kupası"
+        type: choice
+        options:
+          - "1. ve 2. ligler"
+          - "sadece 1. ligler"
+        default: "1. ve 2. ligler"
+      oran_kaynagi:
+        description: "otomatik = lig maçlarında ücretsiz Bet365 (football-data), UEFA'da ESPN (ücretsiz); ikisinde de oranı olmayan maçın ligi için The Odds API (lig başına 2 kredi). 'yakın maçlar' seçilirse güncel oran için önce The Odds API. sadece ücretsiz = hiç kredi harcanmaz. The Odds API = her zaman güncel piyasa ortalaması (kredi harcar)"
+        type: choice
+        options:
+          - otomatik
+          - sadece ücretsiz
+          - The Odds API
+        default: otomatik
+  schedule:
+    - cron: "7,22,37,52 10-23 * * *"     # UTC 10:07-23:52 = Türkiye 13:07-02:52, 15 dakikada bir, sadece sonuçlar
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: skor-tahmin
+  cancel-in-progress: false
+
+jobs:
+  uret:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url || steps.deploy2.outputs.page_url }}
+    env:
+      SONUC_MODU: ${{ github.event_name == 'schedule' || inputs.kapsam == 'sadece sonuçlar (ücretsiz)' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Kütüphaneler
+        run: pip install numpy scipy pandas
+
+      - name: Geçmiş maç arşivi (football-data.co.uk, 22 lig, son 10 sezon, haftalık önbellek)
+        id: tarih
+        run: echo "hafta=$(date +%G-%V)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        if: env.SONUC_MODU != 'true'
+        id: onbellek
+        with:
+          path: gecmis
+          key: gecmis-v5-${{ steps.tarih.outputs.hafta }}
+      - name: Arşivi indir (önbellekte yoksa)
+        if: env.SONUC_MODU != 'true' && steps.onbellek.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p gecmis
+          y=$(date +%y); m=$(date +%-m)
+          if [ "$m" -ge 7 ]; then a=$((10#$y)); else a=$((10#$y - 1)); fi
+          for i in 9 8 7 6 5 4 3 2 1 0; do
+            b=$((a - i)); s=$(printf "%02d%02d" "$b" "$((b + 1))")
+            curl -fsSL -A "Mozilla/5.0" -o "gecmis/$s.zip" "https://www.football-data.co.uk/mmz4281/$s/data.zip" || echo "$s indirilemedi"
+            [ -f "gecmis/$s.zip" ] && unzip -qo "gecmis/$s.zip" -d "gecmis/$s" && rm "gecmis/$s.zip"
+          done
+      - name: Bu sezonun dosyasını tazele (sonuçlar için)
+        if: env.SONUC_MODU == 'true' || steps.onbellek.outputs.cache-hit == 'true'
+        run: |
+          y=$(date +%y); m=$(date +%-m)
+          if [ "$m" -ge 7 ]; then a=$((10#$y)); else a=$((10#$y - 1)); fi
+          s=$(printf "%02d%02d" "$a" "$((a + 1))")
+          if curl -fsSL -A "Mozilla/5.0" -o yeni.zip "https://www.football-data.co.uk/mmz4281/$s/data.zip"; then
+            rm -rf "gecmis/$s" && mkdir -p "gecmis/$s" && unzip -qo yeni.zip -d "gecmis/$s" && rm yeni.zip
+          else
+            echo "$s indirilemedi, önbellekteki kullanılacak"
+          fi
+
+      - name: Fikstür ve Bet365 oranları (football-data, ücretsiz)
+        if: env.SONUC_MODU != 'true'
+        run: curl -fsSL -A "Mozilla/5.0" -o fikstur.csv "https://www.football-data.co.uk/fixtures.csv" || echo "fikstür indirilemedi"
+      - name: Önceki sayfa verisi (sadece sonuç modunda; tahminler korunur)
+        if: env.SONUC_MODU == 'true'
+        run: curl -fsSL "https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}/tahminler.json" -o onceki.json || echo "önceki sayfa verisi alınamadı"
+      - name: Kodları yaz
+        run: |
+          mkdir -p site
+          cat > tahmin_uret.py <<'PYEOF'
+          """
+          Skor tahminleri (v25): sadece elle çalıştırılır. 8 ülkenin 1. ligi + 5 ülkenin 2. ligi + UEFA kupaları (Şampiyonlar Ligi,
+          Avrupa Ligi, Konferans Ligi). UEFA maçlarının geçmiş oran arşivi yok; kalibrasyon lig maçlarından, sonuç ESPN/TheSportsDB'den.
+           1) Arşiv: gecmis/ altındaki football-data sezon CSV'leri (22 lig): sonuç, İY, piyasa ortalaması ve Bet365 oranları.
+           2) Model: oranlardan kâr payı Shin yöntemiyle çıkarılır; 1X2 ve 2.5 Alt/Üst olasılığını tutan beklenen goller bulunur;
+              skor dağılımı Conway–Maxwell–Poisson (ν=1.1). İlk yarı: maç sonu golünden binom inceltme (pay ev %44.4, dep %44.2).
+              MS tahmini: 1/X/2'nin en olası tarafı. Tahmin skoru: MS tahmininin içindeki en olası skor (MS ile hiç çelişmez); 1-1 gibi
+              genel en olası skor ilk 3'te kalır. Güven etiketi: tahmin skorunun olasılığı, son 3 sezonda en olası %20 Yüksek, sonraki %30 Orta.
+              MS formül araştırması (2024-26, 11.106 maç): piyasa %51,5; Elo+form+şut %50,5; piyasa+Elo+form, karar ağaçları, beraberlik
+              kuralı, lige özgü düzeltme, birebir oran geçmişi, form sapması piyasayı geçemedi; yalnız maça yakın oran +0,4 puan.
+           3) Pazar olasılıkları (MS, çifte şans, alt/üst, KG, toplam gol, İY alt/üst) son 3 sezonda pazar başına izotonik kalibrasyonla düzeltilir.
+           4) Tahmini iddaa oranı tek fonksiyondan gelir (iddaa_oran): kesinti olasılığa göre değişir (yayımlanan 52 maçın iddaa
+              oranlarından: ≈1.2 oranda %8, ≈1.6'da %11, ≈2.0'de %13, ≈3.0'te %18); alt/üst, KG ve İY pazarlarında en az %15.
+              Çifte şansın kesintisi ölçülmedi, MS ile aynı varsayıldı.
+           5) Tercih: bizim en olası skorumuzla (ve en az 10 birebir geçmiş maç varsa geçmişin en sık skoruyla) çelişmeyen,
+              tahmini iddaa oranı ≥ 1.40, olasılığı ≥ %58 olan en olası pazar. Test 2024-26 (13 lig): maçların %45'inde tercih, %60 isabet.
+           6) Birebir aynı oranlı geçmiş maçlar: maçın Bet365 1X2 oranları (football-data fikstürü) arşivde tıpatıp aynı olan maçlar;
+              2.5 Üst oranı da aynıysa "tam" ve önce. Skor gücü bizim 3 skorumuzu bu maçların sıklığıyla birleştirir
+              (geçmiş ağırlığı n/(n+1000)); birebir maç az olduğundan en güçlü skor testte maçların yalnız %1,2'sinde tahmin skorundan farklı.
+           6b) Beklenen golü aynı geçmiş maçlar: maçın beklenen golü (sayfadaki gibi 1 ondalık, ev ve dep) arşivde birebir aynı
+              olan maçlar (beklenen golleri aynı yolla, Bet365 oranlarından). O maçların oranları (ortanca, %80 aralığı), pazarların
+              tutma yüzdesi ve adil oranı, en sık skorlar; bu maçın oranıyla yan yana. Tahmin hesabını değiştirmez, bilgi içindir.
+              Ortak küme: bunların içinde Bet365 1X2 oranı da birebir aynı olanlar (6'daki listeyle kesişim); sonuç dağılımı ayrıca
+              verilir, listede önce gelirler (2.5 Üst de aynıysa en önde).
+           7) Günün kuponları: 2'lik (toplam ≥ 2.00) ve 3'lük (toplam ≥ 3.00); her seçim 1.50–2.60, İY pazarları hariç (İY sonucu geç
+              gelir); başlamamış farklı 2–3 maçın birleşimleri içinden tutma olasılığı en yüksek olan. İlk maçı başlayınca kilitlenir.
+              Test 2024-26 (332 gün): 2'lik ort. oran 2.36, %34,9 tuttu; 3'lük ort. oran 3.23, %24,1 tuttu.
+           8) Kayıt: gunluk/GÜN.json (başlamış maçın tahmini değişmez). Sonuç ve İY: football-data (ücretsiz, birkaç günde bir) ve
+              ESPN (ücretsiz, anahtarsız, canlı; İY devre arasından ya da gol dakikalarından); ikisinde de yoksa The Odds API /scores.
+              KAPSAM 'sadece sonuçlar (ücretsiz)': The Odds API'ye hiç gidilmez (iş akışında 15 dakikada bir kendiliğinden çalışır).
+              Geç tahmin: veri çekilmeden başlamış bugünkü maçlar fikstürdeki maç öncesi oranlarla.
+           9) Oran kaynağı (ORAN_KAYNAGI): 'otomatik' = önce ücretsiz (football-data fikstürünün Bet365 oranları; UEFA ve fikstürde
+              olmayan maçlarda ESPN'in gösterdiği oran), hâlâ oranı olmayan maçın ligi için The Odds API (lig başına 2 kredi);
+              'yakın maçlar' kapsamında önce The Odds API (güncel oran). 'sadece ücretsiz' = The Odds API'ye yalnız ücretsiz istekler
+              (/sports, /events). 'The Odds API' = önce The Odds API, alınamayanlar ücretsiz kaynaktan. The Odds API'ye hiç
+              ulaşılamazsa (anahtar yok, kota bitti) fikstür ve ESPN ile devam edilir. Güncel kaynaktan (The Odds API, ESPN)
+              alınmış oran, sonraki çalıştırmada fikstür oranıyla ezilmez. Karar oranın alındığı ana göre (oran_zamani): fikstür
+              oranı için football-data'nın toplama anı (hafta içi maçlar Salı 13:00, hafta sonu maçları Cuma 17:00, İngiltere),
+              The Odds API ve ESPN için çekiş anı; yeni oran eskisinden yeniyse kayıt yenilenir.
+              Kredi: oran isteği lig başına 2, sonuç isteği lig başına 2. Önce 1. ligler; kredi biterse durur.
+          Ortam: ODDS_API_KEY (zorunlu, MOCK_ODDS yoksa), MOCK_ODDS (test JSON'u), MOCK_KALAN (test kredisi), GECMIS (arşiv klasörü),
+                 GUNLUK (kayıt klasörü), FIKSTUR (football-data fixtures.csv yolu),
+                 KAPSAM ('bugün' | 'bugün ve yarın' | 'yakın maçlar (3 saat)' | 'sadece sonuçlar (ücretsiz)'), ONCEKI (sonuç modunda
+                 önceki tahminler.json), MOCK_ESPN (test: ESPN yanıtları), LIGLER_SECIM ('1. ve 2. ligler' | 'sadece 1. ligler'), NOW (test saati),
+                 ORAN_KAYNAGI ('otomatik' | 'sadece ücretsiz' | 'The Odds API'), MOCK_TSDB (test: TheSportsDB yanıtları)
+          """
+          import glob, json, os, sys, urllib.parse, urllib.request
+          import warnings
+          warnings.simplefilter("ignore", UserWarning)                     # football-data tarih biçimi uyarıları
+          from datetime import datetime, timedelta, timezone
+          import numpy as np
+          import pandas as pd
+          from scipy.spatial import cKDTree
+          from scipy.special import gammaln
+
+          LIGLER = {  # The Odds API anahtarı -> (görünen ad, football-data kodu); sıra = kredi önceliği (önce 1. ligler)
+              "soccer_turkey_super_league": ("Süper Lig", "T1"), "soccer_epl": ("Premier Lig", "E0"),
+              "soccer_spain_la_liga": ("La Liga", "SP1"), "soccer_germany_bundesliga": ("Bundesliga", "D1"),
+              "soccer_italy_serie_a": ("Serie A", "I1"), "soccer_france_ligue_one": ("Ligue 1", "F1"),
+              "soccer_netherlands_eredivisie": ("Eredivisie", "N1"), "soccer_portugal_primeira_liga": ("Primeira Liga", "P1"),
+              "soccer_uefa_champs_league": ("Şampiyonlar Ligi", "UCL"), "soccer_uefa_europa_league": ("Avrupa Ligi", "UEL"),
+              "soccer_uefa_europa_conference_league": ("Konferans Ligi", "UECL"),
+              "soccer_efl_champ": ("Championship", "E1"), "soccer_spain_segunda_division": ("La Liga 2", "SP2"),
+              "soccer_germany_bundesliga2": ("2. Bundesliga", "D2"), "soccer_italy_serie_b": ("Serie B", "I2"),
+              "soccer_france_ligue_two": ("Ligue 2", "F2"),
+          }
+          IKINCI = {"soccer_efl_champ", "soccer_spain_segunda_division", "soccer_germany_bundesliga2", "soccer_italy_serie_b",
+                    "soccer_france_ligue_two"}
+          UEFA = {"soccer_uefa_champs_league", "soccer_uefa_europa_league", "soccer_uefa_europa_conference_league"}   # arşivi yok; uzatma olabilir
+          FD_API = {v[1]: k for k, v in LIGLER.items()}                  # football-data kodu -> API anahtarı
+          LIG_SIRA = ["Şampiyonlar Ligi", "Avrupa Ligi", "Konferans Ligi", "Süper Lig", "Premier Lig", "Championship", "La Liga", "La Liga 2", "Bundesliga", "2. Bundesliga",
+                      "Serie A", "Serie B", "Ligue 1", "Ligue 2", "Eredivisie", "Primeira Liga"]   # sayfada ülkeye göre
+          LIG_AD = {"E0": "Premier League", "E1": "Championship", "E2": "League One", "E3": "League Two", "EC": "National League",
+                    "SC0": "İskoçya Prem.", "SC1": "İskoçya Champ.", "SC2": "İskoçya L1", "SC3": "İskoçya L2",
+                    "D1": "Bundesliga", "D2": "2. Bundesliga", "I1": "Serie A", "I2": "Serie B", "SP1": "La Liga", "SP2": "La Liga 2",
+                    "F1": "Ligue 1", "F2": "Ligue 2", "N1": "Eredivisie", "B1": "Belçika", "P1": "Portekiz", "T1": "Süper Lig", "G1": "Yunanistan",
+                    "UCL": "Şampiyonlar Ligi", "UEL": "Avrupa Ligi", "UECL": "Konferans Ligi"}
+          API = "https://api.the-odds-api.com/v4"
+          NU = 1.1                     # COM-Poisson dağılım parametresi: ν>1 → goller Poisson'dan biraz daha az dağınık
+                                       # (test: 33.807 maç, 2022-2026; her sezon yalnızca önceki sezonlarla seçildi)
+          N = 11
+          G = np.arange(N)
+          X, Y = np.meshgrid(G, G, indexing="ij")
+          SONUC = np.sign(X - Y).ravel()          # 1 ev, 0 beraberlik, -1 deplasman
+
+
+          # ---------------------------------------------------------------- model
+          _LOGFAK = gammaln(np.arange(41) + 1)
+
+
+          def _marjinal(a):
+              """Conway–Maxwell–Poisson: P(k) = a^k / ((k!)^ν · Z(a,ν)),  k = 0..10 (normalizasyon 0..40 ile)"""
+              k = np.arange(41)
+              lw = k[None, :] * np.log(a[:, None]) - NU * _LOGFAK[None, :]
+              lw -= lw.max(1, keepdims=True)
+              w = np.exp(lw)
+              return (w / w.sum(1, keepdims=True))[:, :N]
+
+
+          def matrisler(lam, mu):
+              """İki takımın gol dağılımı bağımsız COM-Poisson; 11×11 skor tablosu (0..10 gol)"""
+              lam, mu = np.atleast_1d(lam).astype(float), np.atleast_1d(mu).astype(float)
+              M = _marjinal(lam)[:, :, None] * _marjinal(mu)[:, None, :]
+              return (M / M.sum((1, 2), keepdims=True)).reshape(len(lam), -1)
+
+
+          def shin(odds):
+              q = 1 / np.atleast_2d(np.asarray(odds, float)); Q = q.sum(1, keepdims=True)
+              lo, hi = np.zeros_like(Q), np.full_like(Q, 0.4)
+              for _ in range(50):
+                  z = (lo + hi) / 2
+                  p = (np.sqrt(z * z + 4 * (1 - z) * q * q / Q) - z) / (2 * (1 - z))
+                  b = p.sum(1, keepdims=True) > 1
+                  lo, hi = np.where(b, z, lo), np.where(b, hi, z)
+              z = (lo + hi) / 2
+              return (np.sqrt(z * z + 4 * (1 - z) * q * q / Q) - z) / (2 * (1 - z))
+
+
+          _l = np.arange(0.15, 5.0, 0.02)
+          _LL, _MM = [a.ravel() for a in np.meshgrid(_l, _l, indexing="ij")]
+          _GM = matrisler(_LL, _MM)
+          _OZ = np.c_[_GM[:, SONUC == 1].sum(1), _GM[:, SONUC == 0].sum(1), _GM[:, (X + Y > 2).ravel()].sum(1)]
+          _T3, _T2 = cKDTree(_OZ), cKDTree(_OZ[:, :2])
+          _EG = np.c_[(_GM.reshape(-1, N, N).sum(2) * G).sum(1), (_GM.reshape(-1, N, N).sum(1) * G).sum(1)]   # ızgara noktasının beklenen golleri (ev, dep)
+
+
+          SKOR_MS_UYUMLU = False  # Plan: tahmin skoru bütün skorlar içinde en olası skor. True: MS tarafının içindeki en olası skor.
+
+
+          def ms_yonu(p1, pX, p2, esik=None):
+              """MS yönü (1 ev, 0 beraberlik, -1 deplasman). Beraberlik olasılığı eşiği geçerse X; değilse 1X2'nin en olası tarafı.
+              Eşik her çalıştırmada son 3 sezondan seçilir (istatistik): skor isabetini artıran, MS isabetini düşürmeyen en iyi değer."""
+              b = np.array([1, 0, -1])[np.argmax(np.c_[p1, pX, p2], 1)]
+              if esik is not None:
+                  b = np.where(np.atleast_1d(pX) >= esik, 0, b)
+              return b
+
+
+          def skor_sirasi(M, p1, pX, p2, esik=None):
+              """Skor sırası (düz 121'lik matris, tek maç ya da [n,121]): 1. skor MS tahmininin (1/X/2'den en olası) içindeki en olası skor,
+              ardından kalanlar olasılık sırasıyla. Böylece tahmin skoru MS ile hiç çelişmez (eskiden maçların %64'ünde 1-1 yazıp MS 1 diyordu).
+              Test 2024-26: tahmin skoru isabeti %13,4 -> %11,8; ilk 3 skor isabeti değişmez (%34,2; 1-1 genelde 2. sırada)."""
+              M = np.atleast_2d(M)
+              if not SKOR_MS_UYUMLU:
+                  return np.argsort(-np.atleast_2d(M), 1)
+              b = ms_yonu(p1, pX, p2, esik)
+              bir = np.where(SONUC[None, :] == b[:, None], M, -1).argmax(1)
+              o = np.argsort(-M, 1)
+              return np.c_[bir, np.array([r_[r_ != k][:N * N - 1] for r_, k in zip(o, bir)])]
+
+
+          def beklenen_gol(p1, pX, pO=None):
+              p1, pX = np.atleast_1d(p1), np.atleast_1d(pX)
+              if pO is None:
+                  _, i = _T2.query(np.c_[p1, pX])
+              else:
+                  _, i = _T3.query(np.c_[p1, pX, np.atleast_1d(pO)])
+              return _LL[i], _MM[i]
+
+
+          # ---------------------------------------------------------------- ilk yarı: binom inceltme
+          # Maç sonu ev golü g ise ilk yarı golü ~ Binom(g, r). Pay arşivden (2017-2024, 50 bin maç): ev 0.4438, dep 0.4419;
+          # 2024-26 testinde İY 1X2, İY 0.5/1.5 olasılıkları kalibre çıktı.
+          R_IY = (0.4438, 0.4419)
+          from scipy.stats import binom as _binom
+          _TH = _binom.pmf(G[None, :], G[:, None], R_IY[0])          # [maç sonu gol, ilk yarı gol]
+          _TA = _binom.pmf(G[None, :], G[:, None], R_IY[1])
+          _J = _TH[:, None, :, None] * _TA[None, :, None, :]         # [ev MS, dep MS, ev İY, dep İY]
+          _SG = np.sign(X - Y)
+          _Q = np.stack([(_J * (_SG == s)[None, None]).sum((2, 3)) for s in (1, 0, -1)], -1)   # İY sonucu | MS skoru
+
+
+          def iy_matris(Mm):
+              """11x11 maç sonu matrisi -> 11x11 ilk yarı matrisi (tek maç ya da [n,11,11])"""
+              return np.einsum("gi,...gh,hj->...ij", _TH, Mm, _TA)
+
+
+          def iy_bilgi(Mm):
+              H = iy_matris(Mm)
+              s = np.argsort(-H.ravel())[:3]
+              ad = lambda k: f"{k // N}-{k % N}"
+              T = X + Y
+              ims = {}
+              for i, a in ((0, "1"), (1, "X"), (2, "2")):
+                  for f, b in ((1, "1"), (0, "X"), (-1, "2")):
+                      ims[f"{a}/{b}"] = float((Mm * (_SG == f) * _Q[:, :, i]).sum())
+              en = sorted(ims.items(), key=lambda kv: -kv[1])[:3]
+              return {"tahmin": ad(s[0]), "ilk3": [{"skor": ad(k), "p": round(float(H.ravel()[k]), 4)} for k in s],
+                      "p": {"1": round(float(H[X > Y].sum()), 4), "X": round(float(H[X == Y].sum()), 4), "2": round(float(H[X < Y].sum()), 4)},
+                      "u05": round(float(H[T > 0].sum()), 4), "a15": round(float(H[T < 2].sum()), 4),
+                      "iyms": [{"k": k, "p": round(v, 4)} for k, v in en]}
+
+
+          # ---------------------------------------------------------------- iddaa tercihleri
+          # Pazar olasılığı: MS ve çifte şans piyasadan (Shin), 2.5 piyasadan (Alt/Üst oranı varsa), diğerleri modelden;
+          # ardından son 3 sezonda pazar başına izotonik kalibrasyon. Tahmini iddaa oranı: iddaa_oran (tercih, kupon, en olası pazar).
+          ORAN_MIN, P_MIN = 1.40, 0.58                                  # tercih: tahmini iddaa oranı ≥ 1.40, olasılık ≥ %58
+          KUPONLAR = (("2", 2.0), ("3", 3.0))                          # 2'lik ve 3'lük kupon: toplam tahmini iddaa oranı alt sınırı
+          SECIM_ORAN, KUPON_EN_FAZLA, KUPON_ADAY = (1.50, 2.60), 3, 30  # her seçim 1.50–2.60; en fazla 3 maç; en olası 30 aday
+          _KP = (0.159, 0.225, 0.277, 0.340, 0.433, 0.561, 0.772, 1.0)  # iddaa kesintisi olasılığa (orana) göre: favoride az, sürprizde çok
+          _KC = (0.261, 0.216, 0.184, 0.153, 0.127, 0.114, 0.079, 0.079)
+          _MS_DC = ("MS1", "MSX", "MS2", "1X", "X2", "12")             # çifte şans kesintisi ölçülmedi: MS ile aynı varsayılır
+
+
+          def iddaa_oran(kod, p):
+              c = float(np.interp(p, _KP, _KC))
+              if kod not in _MS_DC:
+                  c = max(c, 0.15)                                     # alt/üst, KG, İY: yayımlanan oranlarda ≈%14–15
+              return max(1.01, 1 / (p * (1 + c)))
+
+
+          PAZARLAR = [("MS1", "MS 1"), ("MSX", "MS X"), ("MS2", "MS 2"), ("1X", "Çifte şans 1-X"), ("X2", "Çifte şans X-2"),
+                      ("12", "Çifte şans 1-2"), ("U15", "1.5 Üst"), ("U25", "2.5 Üst"), ("A25", "2.5 Alt"), ("A35", "3.5 Alt"),
+                      ("U35", "3.5 Üst"), ("KGV", "KG Var"), ("KGY", "KG Yok"), ("T23", "Toplam gol 2-3"),
+                      ("IYU05", "İY 0.5 Üst"), ("IYA15", "İY 1.5 Alt"), ("IYU15", "İY 1.5 Üst")]
+          PAZAR_AD = dict(PAZARLAR)
+          _IY_PAZAR = {"IYU05", "IYA15", "IYU15"}
+
+
+          def pazar_gosterge(h, a, ih=None, ia=None):
+              """Gerçek sonuçlardan pazar tuttu mu (dizi ya da sayı). İY pazarları için ih, ia gerekir (yoksa NaN)."""
+              h, a = np.asarray(h, float), np.asarray(a, float); t = h + a
+              g = {"MS1": h > a, "MSX": h == a, "MS2": h < a, "1X": h >= a, "X2": h <= a, "12": h != a, "U15": t > 1, "U25": t > 2,
+                   "A25": t < 3, "A35": t < 4, "U35": t > 3, "KGV": (h > 0) & (a > 0), "KGY": (h == 0) | (a == 0), "T23": (t >= 2) & (t <= 3)}
+              g = {k: v.astype(float) for k, v in g.items()}
+              if ih is None:
+                  ih = ia = np.full_like(h, np.nan)
+              ih, ia = np.asarray(ih, float), np.asarray(ia, float); it = ih + ia
+              ok = np.isfinite(it)
+              g.update({k: np.where(ok, v.astype(float), np.nan) for k, v in (("IYU05", it > 0), ("IYA15", it < 2), ("IYU15", it > 1))})
+              return g
+
+
+          def pazar_olasilik(M, H, p1, pX, p2, pO=None):
+              """Ham pazar olasılıkları. M, H: [n,11,11] ya da [11,11]; p1..pO: piyasa (dizi ya da sayı)."""
+              T = X + Y
+              f = lambda A, m: A[..., m].sum(-1) if A.ndim == 3 else A[m].sum()
+              o25 = f(M, T > 2) if pO is None else pO
+              return {"MS1": p1, "MSX": pX, "MS2": p2, "1X": p1 + pX, "X2": pX + p2, "12": p1 + p2, "U15": f(M, T > 1),
+                      "U25": o25, "A25": 1 - o25, "A35": f(M, T < 4), "U35": f(M, T > 3), "KGV": f(M, (X > 0) & (Y > 0)),
+                      "KGY": f(M, (X == 0) | (Y == 0)), "T23": f(M, (T >= 2) & (T <= 3)), "IYU05": f(H, T > 0), "IYA15": f(H, T < 2),
+                      "IYU15": f(H, T > 1)}
+
+
+          def _izotonik(x, y, kova=200):
+              """Eşit sayılı kovalarda ortalama + PAV (azalmayan). Dönüş: (x düğümleri, y değerleri)."""
+              o = np.argsort(x); x, y = x[o], y[o]
+              b = np.array_split(np.arange(len(x)), min(kova, len(x)))
+              bx = np.array([x[i].mean() for i in b]); by = [y[i].mean() for i in b]; bw = [len(i) for i in b]
+              v, w, n = [], [], []
+              for yi, wi in zip(by, bw):
+                  v.append(yi); w.append(wi); n.append(1)
+                  while len(v) > 1 and v[-2] > v[-1]:
+                      ww = w[-2] + w[-1]; v[-2] = (v[-2] * w[-2] + v[-1] * w[-1]) / ww; w[-2] = ww; n[-2] += n[-1]
+                      v.pop(); w.pop(); n.pop()
+              return bx, np.repeat(v, n)
+
+
+          def kalibrasyon(df):
+              """Son 3 sezon (İY ve Alt/Üst oranı olan maçlar): pazar başına izotonik eğri, 0.02-0.98 ızgarasında."""
+              s = df[(df.tarih >= df.tarih.max() - pd.Timedelta(days=3 * 365)) & df.pO.notna() & df.ihg.notna() & df.iag.notna()]
+              s = s[(s.ihg <= s.hg) & (s.iag <= s.ag)]
+              if len(s) < 3000:
+                  return None
+              l, m = beklenen_gol(s.p1.values, s.pX.values, s.pO.values)
+              M = matrisler(l, m).reshape(-1, N, N)
+              P = pazar_olasilik(M, iy_matris(M), s.p1.values, s.pX.values, s.p2.values, s.pO.values)
+              Yg = pazar_gosterge(s.hg.values, s.ag.values, s.ihg.values, s.iag.values)
+              izg = np.round(np.arange(0.02, 0.9801, 0.01), 2)
+              out = {}
+              for k, _ in PAZARLAR:
+                  bx, by = _izotonik(np.asarray(P[k], float), Yg[k])
+                  out[k] = np.round(np.interp(izg, bx, by), 4)
+              return {"x": izg, "y": out, "mac": int(len(s))}
+
+
+          def kalibre(kod, p, kal):
+              """Kalibre olasılık. Eskiden 0.30-0.90 dışı ham kalıyordu: en olası pazar (çoğu > 0.90) kalibre ile ham karışık sıralanıyordu."""
+              if kal is None:
+                  return float(p)
+              return float(np.interp(p, kal["x"], kal["y"][kod]))
+
+
+          def pazar_skorla_uyumlu(kod, skor):
+              """Maç sonu skoru bu pazarı tutturur mu (İY pazarları: bu maç sonu skoruyla mümkün mü)."""
+              h, a = (int(v) for v in skor.split("-")); t = h + a
+              return {"MS1": h > a, "MSX": h == a, "MS2": h < a, "1X": h >= a, "X2": h <= a, "12": h != a, "U15": t > 1, "U25": t > 2,
+                      "A25": t < 3, "A35": t < 4, "U35": t > 3, "KGV": h > 0 and a > 0, "KGY": h == 0 or a == 0, "T23": 2 <= t <= 3,
+                      "IYU05": t > 0, "IYA15": True, "IYU15": t > 1}[kod]
+
+
+          K_SKOR = 1000          # skor gücünde modelin ağırlığı (geçmiş ağırlığı n/(n+K)); birebir maç az olduğundan model baskın
+
+
+          def skor_gucu(ilk3, a):
+              """3 skorumuz: model olasılığı, oranı tutan geçmiş maçlardaki sırası (ilk 8) ve birleşik olasılık. En güçlü skor yalnız
+              tahmin skoruyla aynı taraftaki (MS ile uyumlu) skorlardan seçilir."""
+              n = (a or {}).get("toplam") or 0
+              sira = {s: i + 1 for i, (s, _) in enumerate((a or {}).get("frekans", []))}
+              sayi = (a or {}).get("sayi", {})
+              out = []
+              for x in ilk3:
+                  f = sayi.get(x["skor"], 0) / n if n else None
+                  guc = (n * f + K_SKOR * x["p"]) / (n + K_SKOR) if n else x["p"]
+                  out.append({"skor": x["skor"], "p": x["p"], "sira": sira.get(x["skor"]), "sayi": int(sayi.get(x["skor"], 0)),
+                              "guc": round(guc, 4)})
+              taraf = lambda sk: (lambda h, a_: (h > a_) - (h < a_))(*map(int, sk.split("-")))
+              en = max((r for r in out if taraf(r["skor"]) == taraf(ilk3[0]["skor"])), key=lambda r: r["guc"])   # MS ile çelişmeyen
+              g1 = (a or {}).get("frekans", [[None]])[0][0] if n else None
+              return {"skorlar": out, "en_guclu": en["skor"], "guc": en["guc"], "gecmis1": g1}
+
+
+          def tercihler(pc, skorlar=()):
+              """pc: kalibre olasılıklar. Pazar, verilen skorların hepsiyle uyumlu olmalı (bizim 1. skor + geçmişin 1. skoru).
+              Tahmini iddaa oranı (iddaa_oran) >= ORAN_MIN olanlar, olasılığa göre; ilk 3."""
+              aday = sorted(((p, k, iddaa_oran(k, p)) for k, p in pc.items()
+                             if all(pazar_skorla_uyumlu(k, s) for s in skorlar if s)), reverse=True)
+              liste = [{"kod": k, "ad": PAZAR_AD[k], "p": round(p, 4), "oran": round(o, 2)} for p, k, o in aday if o >= ORAN_MIN][:3]
+              sec = liste[0] if liste and liste[0]["p"] >= P_MIN else None
+              return sec, [x for x in liste if x is not sec][:2]
+
+
+          # ---------------------------------------------------------------- arşiv
+          def _kol(d, *adlar):
+              for a in adlar:
+                  if a in d:
+                      return pd.to_numeric(d[a], errors="coerce")
+              return pd.Series(np.nan, index=d.index)
+
+
+          def arsiv_yukle(kok):
+              parca = []
+              for yol in glob.glob(f"{kok}/*/*.csv"):
+                  try:
+                      d = pd.read_csv(yol, encoding="latin-1", on_bad_lines="skip")
+                  except Exception as e:
+                      print("okunamadı", yol, e, file=sys.stderr); continue
+                  d.columns = [c.replace("﻿", "").replace("ï»¿", "") for c in d.columns]
+                  if not {"HomeTeam", "AwayTeam", "FTHG", "FTAG", "Date", "Div"} <= set(d.columns):
+                      continue
+                  d = d.dropna(subset=["HomeTeam", "AwayTeam", "FTHG", "FTAG"])
+                  parca.append(pd.DataFrame({
+                      "lig": d["Div"].astype(str).str.strip(), "tarih": pd.to_datetime(d["Date"], dayfirst=True, errors="coerce"),
+                      "ev": d["HomeTeam"].astype(str).str.strip(), "dep": d["AwayTeam"].astype(str).str.strip(),
+                      "hg": pd.to_numeric(d["FTHG"], errors="coerce"), "ag": pd.to_numeric(d["FTAG"], errors="coerce"),
+                      "ihg": _kol(d, "HTHG"), "iag": _kol(d, "HTAG"),
+                      "H": _kol(d, "AvgH", "BbAvH"), "D": _kol(d, "AvgD", "BbAvD"), "A": _kol(d, "AvgA", "BbAvA"),
+                      "O": _kol(d, "Avg>2.5", "BbAv>2.5"), "U": _kol(d, "Avg<2.5", "BbAv<2.5"),
+                      "bH": _kol(d, "B365H"), "bD": _kol(d, "B365D"), "bA": _kol(d, "B365A"), "bO": _kol(d, "B365>2.5"), "bU": _kol(d, "B365<2.5")}))
+              if not parca:
+                  return None, None
+              ham = pd.concat(parca, ignore_index=True).dropna(subset=["tarih", "hg", "ag"])
+              ham = ham.drop_duplicates(["lig", "tarih", "ev", "dep"]).reset_index(drop=True)
+              df = ham.dropna(subset=["H", "D", "A"])
+              df = df.drop_duplicates(["lig", "tarih", "ev", "dep"]).sort_values("tarih").reset_index(drop=True)
+              m3 = (1 / df[["H", "D", "A"]]).sum(axis=1)
+              df = df[(m3 > 1.0) & (m3 < 1.2)].reset_index(drop=True)
+              p = shin(df[["H", "D", "A"]].values)
+              df["p1"], df["pX"], df["p2"] = p[:, 0], p[:, 1], p[:, 2]
+              qo, qu = 1 / df.O, 1 / df.U
+              df["pO"] = np.where((qo + qu > 1.0) & (qo + qu < 1.2), qo / (qo + qu), np.nan)
+              df[["hg", "ag"]] = df[["hg", "ag"]].astype(int)
+              return df, ham[["lig", "tarih", "ev", "dep", "hg", "ag", "ihg", "iag"]]
+
+
+          def istatistik(df):
+              """Son 3 sezon: güven eşikleri ve etiket başına tahmin skoru isabeti (COM-Poisson, MS ile uyumlu tahmin skoru)."""
+              s = df[(df.tarih >= df.tarih.max() - pd.Timedelta(days=3 * 365)) & df.pO.notna()]
+              l, m = beklenen_gol(s.p1.values, s.pX.values, s.pO.values)
+              M = matrisler(l, m)
+              p1, pX, p2 = s.p1.values, s.pX.values, s.p2.values
+              y = s.hg.clip(upper=N - 1).values * N + s.ag.clip(upper=N - 1).values
+              gy = np.sign(s.hg.values - s.ag.values)
+              tah = skor_sirasi(M, p1, pX, p2)[:, 0]                      # en olası skor
+              msi = float((ms_yonu(p1, pX, p2) == gy).mean())
+              pr = M[np.arange(len(M)), tah]
+              hit = tah == y
+              q80, q50 = np.quantile(pr, 0.8), np.quantile(pr, 0.5)
+              etiket = np.where(pr >= q80, "Yüksek", np.where(pr >= q50, "Orta", "Düşük"))
+              return {"esik_yuksek": float(q80), "esik_orta": float(q50), "mac": int(len(s)),
+                      "ms_isabet": msi, "skor_ms_farkli": float((SONUC[tah] != ms_yonu(p1, pX, p2)).mean()),
+                      "genel_isabet": float(hit.mean()),
+                      "etiket_isabet": {e: float(hit[etiket == e].mean()) for e in ("Yüksek", "Orta", "Düşük")},
+                      "tarih_araligi": [str(s.tarih.min().date()), str(s.tarih.max().date())]}
+
+
+          MIN_GECMIS = 10      # geçmişin en sık skoru tercih kuralında ancak bu kadar birebir maç varsa kullanılır
+
+
+          def oran_anahtari(h, x, a):
+              return f"{h:.2f}/{x:.2f}/{a:.2f}"
+
+
+          from decimal import Decimal, ROUND_HALF_UP
+
+
+          def bg_anahtar(x):
+              """Beklenen golün sayfadaki gösterimi: kayıttaki 2 ondalıklı değer, JS toFixed(1) gibi 1 ondalığa (yarım yukarı)."""
+              return float(Decimal(round(float(x), 2)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+
+
+          class OranAnalizi:
+              """Birebir aynı oranlı geçmiş maçlar: Bet365 1X2 oranları (football-data, maç öncesi) tıpatıp aynı olanlar.
+              2.5 Üst oranı da aynıysa 'tam' (listede önce). Yaklaşık oranlı maç alınmaz."""
+              def __init__(self, df):
+                  d = df.dropna(subset=["bH", "bD", "bA"]).copy()
+                  d = d[(d.bH > 1) & (d.bD > 1) & (d.bA > 1)]
+                  d["anahtar"] = [oran_anahtari(h, x, a) for h, x, a in zip(d.bH.round(2), d.bD.round(2), d.bA.round(2))]
+                  self.df = d.reset_index(drop=True)
+                  self.grup = self.df.groupby("anahtar").indices
+                  self._bg_kur(df)
+
+              def bul(self, b365, goster=40, ilgili=()):
+                  bos = {"toplam": 0, "tam": 0, "frekans": [], "maclar": [], "sayi": {}}
+                  if not b365:
+                      return {**bos, "neden": "Bu maçın Bet365 oranı football-data fikstüründe yok."}
+                  k = oran_anahtari(round(b365["1"], 2), round(b365["X"], 2), round(b365["2"], 2))
+                  ust = round(b365["ust"], 2) if b365.get("ust") else None
+                  ii = self.grup.get(k)
+                  if ii is None or not len(ii):
+                      return {**bos, "anahtar": k, "ust": ust, "neden": "Arşivde bu Bet365 oranlarıyla birebir aynı maç yok."}
+                  d = self.df.iloc[ii]
+                  tam = (d.bO.round(2) == ust).values if ust else np.zeros(len(d), bool)
+                  d = d.assign(tam=tam).sort_values(["tam", "tarih"], ascending=[False, False])
+                  skor = (d.hg.clip(upper=9).astype(str) + "-" + d.ag.clip(upper=9).astype(str))
+                  frek = skor.value_counts()
+                  mac = [{"tarih": f"{r_.tarih:%d.%m.%Y}", "lig": LIG_AD.get(r_.lig, r_.lig), "ev": r_.ev, "dep": r_.dep,
+                          "iy": (f"{int(r_.ihg)}-{int(r_.iag)}" if np.isfinite(r_.ihg) and np.isfinite(r_.iag) else ""),
+                          "ms": f"{r_.hg}-{r_.ag}", "ust": (round(float(r_.bO), 2) if np.isfinite(r_.bO) else None), "tam": bool(r_.tam)}
+                         for r_ in d.head(goster).itertuples()]
+                  return {"anahtar": k, "ust": ust, "toplam": int(len(d)), "tam": int(tam.sum()),
+                          "frekans": [[s_, int(v)] for s_, v in frek.head(8).items()], "maclar": mac,
+                          "sayi": {s_: int(frek.get(s_, 0)) for s_ in ilgili}}
+
+              def _bg_kur(self, df):
+                  """Her arşiv maçının sayfadaki gibi beklenen golü: Bet365 oranlarından (yoksa piyasa ortalamasından), Shin ile kâr payı
+                  çıkarılıp uygulamadaki ızgarayla. Anahtar: 1 ondalık (ev, dep), sayfadaki gösterimin aynısı."""
+                  d = df.copy()
+                  gec = lambda *k: np.all([np.isfinite(d[c].values) & (d[c].values > 1) for c in k], axis=0)
+                  b = gec("bH", "bD", "bA")
+                  d["b_anahtar"] = [oran_anahtari(h, x, a) if ok else "" for h, x, a, ok in
+                                    zip(np.round(d.bH.values, 2), np.round(d.bD.values, 2), np.round(d.bA.values, 2), b)]
+                  with np.errstate(divide="ignore", invalid="ignore"):
+                      ters = 1 / d.bH.values + 1 / d.bD.values + 1 / d.bA.values
+                  b &= np.where(b, (ters > 1.0) & (ters < 1.25), False)          # tutarsız Bet365 satırında piyasa ortalaması
+                  o1, oX, o2 = (np.where(b, d[x].values, d[y].values) for x, y in (("bH", "H"), ("bD", "D"), ("bA", "A")))
+                  bou = b & gec("bO", "bU")
+                  oO, oU = np.where(bou, d.bO.values, d.O.values), np.where(bou, d.bU.values, d.U.values)
+                  p = shin(np.c_[o1, oX, o2])
+                  with np.errstate(divide="ignore", invalid="ignore"):
+                      qo, qu = 1 / oO, 1 / oU
+                      pO = np.where(np.isfinite(qo + qu) & (qo + qu > 1.0) & (qo + qu < 1.2), qo / (qo + qu), np.nan)
+                  i = np.empty(len(d), int)
+                  v = np.isfinite(pO)
+                  if v.any():
+                      i[v] = _T3.query(np.c_[p[v, 0], p[v, 1], pO[v]])[1]
+                  if (~v).any():
+                      i[~v] = _T2.query(np.c_[p[~v, 0], p[~v, 1]])[1]
+                  d["o1"], d["oX"], d["o2"], d["oO"], d["oU"] = o1, oX, o2, np.where(np.isfinite(pO), oO, np.nan), np.where(np.isfinite(pO), oU, np.nan)
+                  d["bg_ev"], d["bg_dep"] = [bg_anahtar(x) for x in _EG[i, 0]], [bg_anahtar(x) for x in _EG[i, 1]]
+                  self.bg = d.reset_index(drop=True)
+                  self.bg_grup = self.bg.groupby(["bg_ev", "bg_dep"]).indices
+
+              def bg_bul(self, eg, oran=None, b365=None, goster=15, ortak_en_cok=30):
+                  """Beklenen golü (1 ondalık) birebir aynı geçmiş maçlar: o maçların oranları (ortanca ve %80 aralığı), pazarların
+                  tutma yüzdesi ve en sık skorlar; yanında bu maçın oranı. Ortak küme: bunların içinde Bet365 1X2 oranı da bu maçla
+                  birebir aynı olanlar ('aynı oranlı geçmiş maçlar' listesiyle kesişim; 2.5 Üst de aynıysa 'tam'). Listede önce onlar."""
+                  a, b = bg_anahtar(eg[0]), bg_anahtar(eg[1])
+                  ii = self.bg_grup.get((a, b))
+                  if ii is None or not len(ii):
+                      return {"anahtar": [a, b], "toplam": 0, "neden": "Arşivde beklenen golü birebir aynı maç yok."}
+                  bk = oran_anahtari(round(float(b365["1"]), 2), round(float(b365["X"]), 2), round(float(b365["2"]), 2)) if b365 else None
+                  ust = round(float(b365["ust"]), 2) if b365 and b365.get("ust") else None
+                  d = self.bg.iloc[ii]
+                  ortak = (d.b_anahtar.values == bk) if bk else np.zeros(len(d), bool)
+                  tam = (ortak & (np.round(d.bO.values, 2) == ust)) if ust else np.zeros(len(d), bool)
+                  d = d.assign(ortak=ortak, tam=tam).sort_values(["tam", "ortak", "tarih"], ascending=[False, False, False])
+                  hg, ag = d.hg.values.astype(int), d.ag.values.astype(int)
+                  olay = {"1": hg > ag, "X": hg == ag, "2": hg < ag, "ust": hg + ag > 2, "alt": hg + ag < 3, "kg": (hg > 0) & (ag > 0)}
+                  kol = {"1": "o1", "X": "oX", "2": "o2", "ust": "oO", "alt": "oU"}
+                  satir = []
+                  for k, ad in (("1", "MS 1"), ("X", "MS X"), ("2", "MS 2"), ("ust", "2.5 Üst"), ("alt", "2.5 Alt"), ("kg", "KG Var")):
+                      r = {"kod": k, "ad": ad, "tuttu": round(float(olay[k].mean()), 4)}
+                      if k in kol:
+                          v = d[kol[k]].values
+                          v = v[np.isfinite(v) & (v > 1)]
+                          if len(v):
+                              r.update({"ortanca": round(float(np.median(v)), 2), "alt_s": round(float(np.quantile(v, 0.1)), 2),
+                                        "ust_s": round(float(np.quantile(v, 0.9)), 2)})
+                      if oran and oran.get(k):
+                          r["bu"] = round(float(oran[k]), 2)
+                      satir.append(r)
+                  skor = (d.hg.clip(upper=9).astype(int).astype(str) + "-" + d.ag.clip(upper=9).astype(int).astype(str)).value_counts()
+                  o = d[d.ortak]
+                  ortak_ozet = None
+                  if bk:
+                      ortak_ozet = {"anahtar": bk, "ust": ust, "toplam": int(len(o)), "tam": int(o.tam.sum())}
+                      if len(o):
+                          oh, oa = o.hg.values.astype(int), o.ag.values.astype(int)
+                          oskor = (o.hg.clip(upper=9).astype(int).astype(str) + "-" + o.ag.clip(upper=9).astype(int).astype(str)).value_counts()
+                          ortak_ozet.update({"1": round(float((oh > oa).mean()), 4), "X": round(float((oh == oa).mean()), 4),
+                                             "2": round(float((oh < oa).mean()), 4), "ust_tuttu": round(float((oh + oa > 2).mean()), 4),
+                                             "kg": round(float(((oh > 0) & (oa > 0)).mean()), 4),
+                                             "frekans": [[s_, int(v)] for s_, v in oskor.head(5).items()]})
+                  liste = pd.concat([o.head(ortak_en_cok), d[~d.ortak].head(10 if len(o) else goster)])
+                  mac = [{"tarih": f"{r_.tarih:%d.%m.%Y}", "lig": LIG_AD.get(r_.lig, r_.lig), "ev": r_.ev, "dep": r_.dep,
+                          "iy": (f"{int(r_.ihg)}-{int(r_.iag)}" if np.isfinite(r_.ihg) and np.isfinite(r_.iag) else ""),
+                          "ms": f"{int(r_.hg)}-{int(r_.ag)}", "oran": [round(float(r_.o1), 2), round(float(r_.oX), 2), round(float(r_.o2), 2)],
+                          "ortak": bool(r_.ortak), "tam": bool(r_.tam)}
+                         for r_ in liste.itertuples()]
+                  return {"anahtar": [a, b], "toplam": int(len(d)), "lig": int(d.lig.nunique()), "satir": satir,
+                          "frekans": [[s_, int(v)] for s_, v in skor.head(6).items()], "ortak": ortak_ozet, "maclar": mac}
+
+
+          # ---------------------------------------------------------------- zaman
+          try:
+              from zoneinfo import ZoneInfo
+              TZ = ZoneInfo("Europe/Istanbul")
+              LONDRA = ZoneInfo("Europe/London")               # football-data saatleri İngiltere saati
+          except Exception:                                    # yedek: Türkiye sabit UTC+3
+              TZ = timezone(timedelta(hours=3))
+              LONDRA = timezone.utc
+
+
+          def simdi_utc():
+              s = os.environ.get("NOW")                        # test için sahte saat
+              return datetime.fromisoformat(s.replace("Z", "+00:00")) if s else datetime.now(timezone.utc)
+
+
+          def ts(iso):
+              return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+
+
+          def iso_z(dt):
+              return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+          def yerel_gun(iso):
+              return ts(iso).astimezone(TZ).date().isoformat()
+
+
+          # ---------------------------------------------------------------- API (gerçek ya da test verisi)
+          class Api:
+              """The Odds API. Ücretsiz: /sports, /events. Ücretli: /odds (maç dönerse pazar×bölge), /scores (daysFrom ile 2)."""
+              def __init__(self):
+                  self.kalan, self.harcanan = None, 0
+                  self.mock = None
+                  if os.environ.get("MOCK_ODDS"):
+                      m = json.load(open(os.environ["MOCK_ODDS"]))
+                      self.mock = m if "odds" in m else {"odds": m, "scores": {}}
+                      self.kalan = int(os.environ.get("MOCK_KALAN", 500))
+
+              def get(self, yol, **param):
+                  if self.mock is not None:
+                      return self._sahte(yol, param)
+                  param["apiKey"] = os.environ["ODDS_API_KEY"]
+                  with urllib.request.urlopen(f"{API}{yol}?{urllib.parse.urlencode(param)}", timeout=30) as r:
+                      veri = json.load(r)
+                      if r.headers.get("x-requests-remaining") is not None:
+                          self.kalan = int(float(r.headers["x-requests-remaining"]))
+                      self.harcanan += int(float(r.headers.get("x-requests-last") or 0))
+                      return veri
+
+              def _sahte(self, yol, param):
+                  odds, scores = self.mock["odds"], self.mock.get("scores", {})
+                  if yol == "/sports":
+                      return [{"key": k} for k in set(odds) | set(scores)]
+                  key, uc = yol.split("/")[2], yol.split("/")[3]
+                  olaylar = odds.get(key, [])
+                  if uc == "events":
+                      return [{k: v for k, v in e.items() if k != "bookmakers"} for e in olaylar]
+                  if uc == "odds":
+                      a, b = ts(param["commenceTimeFrom"]), ts(param["commenceTimeTo"])
+                      out = [e for e in olaylar if a <= ts(e["commence_time"]) <= b]
+                      if out:
+                          self.harcanan += 2; self.kalan -= 2
+                      return out
+                  if uc == "scores":
+                      self.harcanan += 2; self.kalan -= 2
+                      return scores.get(key, [])
+                  return []
+
+
+          # ---------------------------------------------------------------- ESPN: ücretsiz canlı skor ve sonuç (anahtar yok, kredi yok)
+          ESPN = {"soccer_turkey_super_league": "tur.1", "soccer_epl": "eng.1", "soccer_spain_la_liga": "esp.1",
+                  "soccer_germany_bundesliga": "ger.1", "soccer_italy_serie_a": "ita.1", "soccer_france_ligue_one": "fra.1",
+                  "soccer_netherlands_eredivisie": "ned.1", "soccer_portugal_primeira_liga": "por.1", "soccer_efl_champ": "eng.2",
+                  "soccer_spain_segunda_division": "esp.2", "soccer_germany_bundesliga2": "ger.2", "soccer_italy_serie_b": "ita.2",
+                  "soccer_france_ligue_two": "fra.2", "soccer_uefa_champs_league": "uefa.champions",
+                  "soccer_uefa_europa_league": "uefa.europa", "soccer_uefa_europa_conference_league": "uefa.europa.conf"}
+          ESPN_URL = "https://site.api.espn.com/apis/site/v2/sports/soccer/{}/scoreboard"
+          _IPTAL = ("POSTPONED", "CANCELED", "CANCELLED", "ABANDONED", "SUSPENDED", "FORFEIT", "DELAYED")
+
+
+          def espn_getir(slug, g1, g2):
+              """Bir ligin g1..g2 (YYYYMMDD, ESPN'de ABD doğu günü) maçları. Test: MOCK_ESPN dosyası; MOCK_ODDS varken ağa çıkılmaz."""
+              if os.environ.get("MOCK_ESPN"):
+                  return json.load(open(os.environ["MOCK_ESPN"])).get(slug, {"events": []})
+              if os.environ.get("MOCK_ODDS"):
+                  return {"events": []}
+              h = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+                   "Accept": "application/json", "Accept-Language": "en-US,en;q=0.9"}
+              gunler = [g1] if g1 == g2 else [f"{g1}-{g2}"]
+              d1, d2 = datetime.strptime(g1, "%Y%m%d"), datetime.strptime(g2, "%Y%m%d")
+              tek = [(d1 + timedelta(days=i)).strftime("%Y%m%d") for i in range((d2 - d1).days + 1)]
+              son = None
+              for host in ("site.api.espn.com", "site.web.api.espn.com"):
+                  for dz in (gunler, tek):                                    # önce aralık, olmazsa gün gün
+                      try:
+                          ev = []
+                          for g in dz:
+                              url = f"https://{host}/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={g}&limit=300"
+                              with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=25) as r:
+                                  ev += json.load(r).get("events", [])
+                          return {"events": ev}
+                      except Exception as e:
+                          son = e
+              raise son
+
+
+          def _dakika(s):
+              """ESPN gol dakikası: "67'" -> 67, "45'+2'" -> 45 (ilk yarının uzatması). Okunamazsa None."""
+              m = re.match(r"\s*(\d+)", str(s or ""))
+              return int(m.group(1)) if m else None
+
+
+          def espn_cozumle(veri):
+              """Maç listesi: takımlar, başlama, durum, skor ve İY skoru. İY: devre arasındaysa o anki skor; ikinci yarı başladıysa
+              gollerin dakikasından (45 ve 45+ ilk yarı). Gol ayrıntısı skorla birebir tutmuyorsa İY boş kalır (football-data tamamlar)."""
+              out = []
+              for e in (veri or {}).get("events", []):
+                  try:
+                      c = e["competitions"][0]
+                      st = e.get("status") or c.get("status") or {}
+                      tp = st.get("type") or {}
+                      tk = {x["homeAway"]: x for x in c["competitors"]}
+                      ev, dep = tk["home"], tk["away"]
+                      h, a = int(float(ev.get("score") or 0)), int(float(dep.get("score") or 0))
+                      eid, did = str(ev["team"]["id"]), str(dep["team"]["id"])
+                  except (KeyError, IndexError, TypeError, ValueError):
+                      continue
+                  ad, durum, donem = str(tp.get("name", "")), str(tp.get("state", "")), int(st.get("period") or 0)
+                  iptal = any(w in ad for w in _IPTAL)
+                  bitti = bool(tp.get("completed")) and durum == "post" and not iptal
+                  iy = None
+                  if ad == "STATUS_HALFTIME":
+                      iy = (h, a)
+                  elif not iptal and durum in ("in", "post") and donem >= 2:
+                      gol = [d for d in c.get("details") or [] if d.get("scoringPlay")]
+                      dk = [_dakika((d.get("clock") or {}).get("displayValue")) for d in gol]
+                      kim = [str((d.get("team") or {}).get("id")) for d in gol]
+                      if None not in dk and kim.count(eid) == h and kim.count(did) == a and len(kim) == h + a:
+                          iy = (sum(k == eid and m <= 45 for k, m in zip(kim, dk)), sum(k == did and m <= 45 for k, m in zip(kim, dk)))
+                  uzatma = not iptal and (donem > 2 or any(w in ad for w in ("AET", "PEN", "EXTRA", "SHOOTOUT")))
+                  if uzatma:                                                   # bahis pazarları 90 dakikanın skoruna göre
+                      gol = [d for d in c.get("details") or [] if d.get("scoringPlay") and not d.get("shootout")]
+                      dk = [_dakika((d.get("clock") or {}).get("displayValue")) for d in gol]
+                      kim = [str((d.get("team") or {}).get("id")) for d in gol]
+                      ls = lambda t: [float((v or {}).get("value") or 0) for v in (t.get("linescores") or [])]
+                      if None not in dk and kim.count(eid) == h and kim.count(did) == a and len(kim) == h + a:
+                          h, a = sum(k == eid and m <= 90 for k, m in zip(kim, dk)), sum(k == did and m <= 90 for k, m in zip(kim, dk))
+                      elif len(ls(ev)) >= 2 and len(ls(dep)) >= 2:
+                          h, a = int(sum(ls(ev)[:2])), int(sum(ls(dep)[:2]))
+                      else:
+                          bitti = False                                        # 90 dakika skoru bulunamadı: sonuç yazılmaz
+                  adlar = lambda t: [v for v in {t["team"].get(k) for k in ("displayName", "shortDisplayName", "name")} if v]
+                  out.append({"id": str(e.get("id")), "ev": adlar(ev), "dep": adlar(dep), "baslama": e.get("date"), "durum": durum,
+                              "bitti": bitti, "iptal": iptal, "skor": (h, a), "iy": iy, "dakika": st.get("displayClock"), "uzatma": uzatma})
+              return out
+
+
+          def espn_esle(x, olaylar):
+              """Kayıttaki maçın ESPN karşılığı: başlama farkı ≤ 3 saat, iki takım adı benzer (en iyi aday)."""
+              en, en_p = None, 0
+              for o in olaylar:
+                  if not o["baslama"] or abs((ts(o["baslama"]) - ts(x["baslama"])).total_seconds()) > 3 * 3600:
+                      continue
+                  be = max(benzerlik(x["ev"], n) for n in o["ev"]); bd = max(benzerlik(x["dep"], n) for n in o["dep"])
+                  if (be + bd >= 1.3 or (max(be, bd) >= 0.75 and min(be, bd) >= 0.3)) and be + bd > en_p:
+                      en, en_p = o, be + bd
+              return en
+
+
+          # ---------------------------------------------------------------- ESPN oranları: ücretsiz, anahtarsız, tek şirket (çoğunlukla DraftKings)
+          def _ondalik(v):
+              """ESPN oranı -> ondalık. Amerikan (+150, -120, 'EVEN') ya da zaten ondalık (1.85). Okunamazsa None."""
+              if v is None or isinstance(v, bool):
+                  return None
+              s = str(v).strip().upper().replace("\u2212", "-").replace(",", ".")
+              if s in ("EVEN", "EV", "PK"):
+                  return 2.0
+              try:
+                  x = float(s)
+              except ValueError:
+                  return None
+              if x >= 100:
+                  return 1 + x / 100
+              if x <= -100:
+                  return 1 + 100 / -x
+              return x if 1.01 < x < 100 else None
+
+
+          def _ml(x):
+              """Oran alanı: sayı / metin, {moneyLine|odds} ya da {current|close|open: {...}} yapısı."""
+              if isinstance(x, dict):
+                  for k in ("moneyLine", "odds", "american", "decimal"):
+                      if k in x and not isinstance(x[k], dict):
+                          v = _ondalik(x[k])
+                          if v:
+                              return v
+                  for k in ("current", "close", "open"):
+                      if isinstance(x.get(k), dict):
+                          v = _ml(x[k])
+                          if v:
+                              return v
+                  return None
+              return _ondalik(x)
+
+
+          def espn_oran_coz(veri):
+              """ESPN maç listesinden maç öncesi oranlar: 1X2 (beraberlik dahil) ve varsa 2.5 Alt/Üst. ESPN oranı maç başlayınca kaldırır.
+              Biçim belgelenmediği için birkaç yapı denenir; tutarsız oran (kâr payı %0-25 dışı) alınmaz."""
+              out = []
+              for e in (veri or {}).get("events", []):
+                  try:
+                      c = e["competitions"][0]
+                      tk = {x["homeAway"]: x for x in c["competitors"]}
+                      ev, dep = tk["home"]["team"], tk["away"]["team"]
+                  except (KeyError, IndexError, TypeError):
+                      continue
+                  for o in c.get("odds") or []:
+                      if not isinstance(o, dict):
+                          continue
+                      ml = o.get("moneyline") if isinstance(o.get("moneyline"), dict) else {}
+                      h = _ml(o.get("homeTeamOdds")) or _ml(ml.get("home"))
+                      a = _ml(o.get("awayTeamOdds")) or _ml(ml.get("away"))
+                      x = _ml(o.get("drawOdds")) or _ml(ml.get("draw"))
+                      if not (h and x and a) or not (1.0 < 1 / h + 1 / x + 1 / a < 1.25):
+                          continue
+                      oran = {"1": round(h, 3), "X": round(x, 3), "2": round(a, 3), "kitap": 1}
+                      t = o.get("total") if isinstance(o.get("total"), dict) else {}
+                      cizgi = o.get("overUnder")
+                      if cizgi is None and isinstance(t.get("over"), dict):        # {"over": {"close": {"line": "o2.5", "odds": "-120"}}}
+                          u = t["over"].get("close") or t["over"].get("current") or {}
+                          m_ = re.search(r"(\d+(?:\.\d+)?)", str(u.get("line") if isinstance(u, dict) else ""))
+                          cizgi = m_.group(1) if m_ else None
+                      try:
+                          cizgi = float(cizgi)
+                      except (TypeError, ValueError):
+                          cizgi = None
+                      ov = _ondalik(o.get("overOdds")) or _ml(t.get("over"))
+                      un = _ondalik(o.get("underOdds")) or _ml(t.get("under"))
+                      if cizgi == 2.5 and ov and un and 1.0 < 1 / ov + 1 / un < 1.2:
+                          oran.update({"ust": round(ov, 3), "alt": round(un, 3)})
+                      adlar = lambda t_: [v for v in dict.fromkeys(t_.get(k) for k in ("displayName", "shortDisplayName", "name")) if v]
+                      out.append({"id": str(e.get("id")), "ev": adlar(ev), "dep": adlar(dep), "baslama": e.get("date"), "oran": oran,
+                                  "saglayici": str((o.get("provider") or {}).get("name") or "ESPN")})
+                      break
+              return out
+
+
+          # ---------------------------------------------------------------- oranlar
+          def ortalama_oranlar(ev):
+              h, d, a, o, u, kitap = [], [], [], [], [], set()
+              for bm in ev.get("bookmakers", []):
+                  for mk in bm.get("markets", []):
+                      if mk["key"] == "h2h":
+                          f = {x["name"]: x["price"] for x in mk["outcomes"]}
+                          if ev["home_team"] in f and ev["away_team"] in f and "Draw" in f:
+                              h.append(f[ev["home_team"]]); d.append(f["Draw"]); a.append(f[ev["away_team"]]); kitap.add(bm["key"])
+                      elif mk["key"] == "totals":
+                          f = {x["name"]: x["price"] for x in mk["outcomes"] if x.get("point") == 2.5}
+                          if "Over" in f and "Under" in f:
+                              o.append(f["Over"]); u.append(f["Under"])
+              if not h:
+                  return None
+              r = {"1": float(np.mean(h)), "X": float(np.mean(d)), "2": float(np.mean(a)), "kitap": len(kitap)}
+              if o:
+                  r.update({"ust": float(np.mean(o)), "alt": float(np.mean(u))})
+              return r
+
+
+          # ---------------------------------------------------------------- tahmin
+          def tahmin(oran, ist, analiz, kal=None, b365=None):
+              p = shin([[oran["1"], oran["X"], oran["2"]]])[0]
+              pO = None
+              if "ust" in oran:
+                  qo, qu = 1 / oran["ust"], 1 / oran["alt"]; pO = qo / (qo + qu)
+              l, m = beklenen_gol(p[0], p[1], pO); l, m = float(l[0]), float(m[0])
+              M = matrisler(l, m)[0]
+              esik = None
+              sira = skor_sirasi(M, p[0], p[1], p[2], esik)[0][:5]                 # 1. skor MS tahminiyle uyumlu
+              ad = lambda k: f"{k // N}-{k % N}"
+              ilk5 = [{"skor": ad(k), "p": round(float(M[k]), 4)} for k in sira]
+              Mm = M.reshape(N, N)
+              eg_ev, eg_dep = float((Mm.sum(1) * G).sum()), float((Mm.sum(0) * G).sum())     # gerçek beklenen goller
+              T = (X + Y).ravel()
+              alt_ust = [{"cizgi": c, "ust": round(float(M[T > c].sum()), 4), "alt": round(float(M[T < c].sum()), 4)}
+                         for c in (0.5, 1.5, 2.5, 3.5)]
+              guven = float(M[sira[0]])                                       # tahmin skorunun olasılığı
+              e_y, e_o = (ist["esik_yuksek"], ist["esik_orta"]) if ist else (0.1272, 0.1094)   # yedek: 22 lig son 3 sezon
+              etiket = "Yüksek" if guven >= e_y else ("Orta" if guven >= e_o else "Düşük")
+              out = {"p": {"1": round(float(p[0]), 4), "X": round(float(p[1]), 4), "2": round(float(p[2]), 4)},
+                     "beklenen_gol": [round(eg_ev, 2), round(eg_dep, 2)], "alt_ust": alt_ust,
+                     "kg_var": round(float(M.reshape(N, N)[1:, 1:].sum()), 4), "ilk5": ilk5, "tahmin": ilk5[0]["skor"],
+                     "guven": round(guven, 4), "guven_etiket": etiket}
+              out["ms"] = ms_tahmini(out["p"], esik)
+              out["iy"] = iy_bilgi(Mm)
+              pz = pazar_olasilik(Mm, iy_matris(Mm), float(p[0]), float(p[1]), float(p[2]), pO)
+              pc = {k: kalibre(k, float(v), kal) for k, v in pz.items()}
+              out["pazar"] = {k: round(v, 4) for k, v in pc.items()}
+              bk = max(pc, key=pc.get)                                        # en olası pazar (sayfada Ayrıntılar'da)
+              out["banko"] = {"kod": bk, "ad": PAZAR_AD[bk], "p": round(pc[bk], 4), "oran": round(iddaa_oran(bk, pc[bk]), 2)}
+              a = None
+              if analiz is not None:
+                  a = analiz.bul(b365, ilgili=[x["skor"] for x in ilk5[:3]])
+                  out["oran_analizi"] = a
+                  out["bg_gecmis"] = analiz.bg_bul(out["beklenen_gol"], oran, b365)     # beklenen golü aynı geçmiş maçlar
+              sg = skor_gucu(ilk5[:3], a)
+              out["skor_gucu"] = sg
+              g1 = sg["gecmis1"] if a and a["toplam"] >= MIN_GECMIS else None      # az maçta en sık skor rastlantı
+              out["tercih"], out["alternatif"] = tercihler(pc, (ilk5[0]["skor"], g1))
+              return out
+
+
+          # ---------------------------------------------------------------- günlük kayıt (gunluk/YYYY-AA-GG.json)
+          import difflib, re, unicodedata
+          _EK = {"fc", "cf", "sc", "ac", "as", "jk", "sk", "fk", "afc", "cd", "ud", "sd", "us", "ssc", "club", "calcio", "de",
+                 "bk", "if", "rc", "osc", "ogc", "sv", "vfb", "vfl", "tsg", "fsv", "bsc", "the", "and"}
+
+
+          def _norm(s):
+              s = unicodedata.normalize("NFKD", str(s)).encode("ascii", "ignore").decode().lower()
+              return " ".join(t for t in re.sub(r"[^a-z0-9 ]", " ", s).split() if t not in _EK and not t.isdigit())
+
+
+          def benzerlik(a, b):
+              a, b = _norm(a), _norm(b)
+              if not a or not b:
+                  return 0.0
+              if a in b or b in a:
+                  return 1.0
+              for k, u in ((a, b), (b, a)):                                  # kısaltma: QPR = Queens Park Rangers
+                  if " " not in k and 2 <= len(k) <= 4 and len(u.split()) == len(k) and "".join(t[0] for t in u.split()) == k:
+                      return 1.0
+              return difflib.SequenceMatcher(None, a, b).ratio()
+          BG_OZET = ("anahtar", "toplam", "lig", "satir", "frekans", "ortak", "neden")     # kayıtta tutulan özet (son maçlar listesi sayfa verisinde)
+          KAYIT_ALANLARI = ("id", "lig", "lig_key", "baslama", "ev", "dep", "oran", "p", "beklenen_gol", "alt_ust", "kg_var",
+                            "ilk5", "tahmin", "guven", "guven_etiket", "iy", "tercih", "alternatif", "skor_gucu",
+                            "gec_tahmin", "ms", "banko", "pazar", "oran_kaynak", "oran_zamani")
+
+
+          def fikstur_oku(yol):
+              """football-data fixtures.csv -> oranlı fikstür (sadece bizim ligler). Oran: Bet365, yoksa piyasa ortalaması.
+              Oranlar hafta sonu maçları için Cuma, hafta içi maçları için Salı öğleden sonra toplanır (maçtan 1-3 gün önce)."""
+              if not yol or not os.path.exists(yol):
+                  return []
+              try:
+                  d = pd.read_csv(yol, encoding="latin-1", on_bad_lines="skip")
+              except Exception as e:
+                  print("fikstür okunamadı", e, file=sys.stderr); return []
+              d.columns = [str(c).replace("\ufeff", "").replace("ï»¿", "").strip() for c in d.columns]
+              if not {"Div", "Date", "HomeTeam", "AwayTeam"} <= set(d.columns):
+                  return []
+              b = [_kol(d, c) for c in ("B365H", "B365D", "B365A", "B365>2.5", "B365<2.5")]
+              o = [_kol(d, c) for c in ("AvgH", "AvgD", "AvgA", "Avg>2.5", "Avg<2.5")]
+              gecerli = lambda *v: all(np.isfinite(x) and x > 1 for x in v)
+              out = []
+              for i, r in d.iterrows():
+                  kod = str(r["Div"]).strip()
+                  if kod not in FD_API:
+                      continue
+                  if gecerli(b[0][i], b[1][i], b[2][i]):
+                      kay, s = "Bet365", b
+                  elif gecerli(o[0][i], o[1][i], o[2][i]):
+                      kay, s = "piyasa ort.", o
+                  else:
+                      continue
+                  try:
+                      g = pd.to_datetime(str(r["Date"]), dayfirst=True)
+                      hh, mm = (int(x) for x in str(r.get("Time") if isinstance(r.get("Time"), str) else "15:00").split(":")[:2])
+                      t = datetime(g.year, g.month, g.day, hh, mm, tzinfo=LONDRA).astimezone(timezone.utc)
+                  except Exception:
+                      continue
+                  oran = {"1": float(s[0][i]), "X": float(s[1][i]), "2": float(s[2][i]), "kitap": 1 if kay == "Bet365" else 0}
+                  for au in (s, o):                                             # 2.5 Alt/Üst: aynı kaynaktan, yoksa ortalamadan
+                      if gecerli(au[3][i], au[4][i]):
+                          oran.update({"ust": float(au[3][i]), "alt": float(au[4][i])}); break
+                  b365 = None                                                   # birebir oran geçmişi için (arşivde Bet365)
+                  if gecerli(b[0][i], b[1][i], b[2][i]):
+                      b365 = {"1": float(b[0][i]), "X": float(b[1][i]), "2": float(b[2][i])}
+                      if gecerli(b[3][i]):
+                          b365["ust"] = float(b[3][i])
+                  out.append({"kod": kod, "lig_key": FD_API[kod], "baslama": iso_z(t), "ev": str(r["HomeTeam"]).strip(),
+                              "dep": str(r["AwayTeam"]).strip(), "oran": oran, "b365": b365, "kaynak": f"{kay} · football-data"})
+              return out
+
+
+          def fd_toplama(baslama):
+              """football-data oranlarının toplandığı an (yaklaşık, İngiltere saati): Salı-Perşembe maçları için o haftanın Salı 13:00'ü,
+              Cuma-Pazartesi maçları için Cuma 17:00 (site: hafta içi maçlar Salı, hafta sonu maçları Cuma öğleden sonra)."""
+              t = ts(baslama).astimezone(LONDRA)
+              g = t.weekday()                                               # Pzt 0 ... Paz 6
+              if g in (1, 2, 3):
+                  gun, saat = t.date() - timedelta(days=g - 1), 13
+              else:
+                  gun, saat = t.date() - timedelta(days=(g - 4) % 7), 17
+              return min(datetime(gun.year, gun.month, gun.day, saat, tzinfo=LONDRA).astimezone(timezone.utc), ts(baslama))
+          def fd_kimlik(f):
+              """The Odds API'de karşılığı olmayan fikstür maçının kalıcı kimliği."""
+              return "fd-" + "-".join([f["kod"], f["baslama"][:10], _norm(f["ev"]).replace(" ", "_"), _norm(f["dep"]).replace(" ", "_")])
+          def ayni_mac(a_ev, a_dep, a_t, b_ev, b_dep, b_t, saat=3):
+              """İki kaynaktaki maç aynı mı: başlama farkı en çok 3 saat + iki takım adı benzer."""
+              if abs((ts(a_t) - ts(b_t)).total_seconds()) > saat * 3600:
+                  return False
+              be, bd = benzerlik(a_ev, b_ev), benzerlik(a_dep, b_dep)
+              return be + bd >= 1.3 or (max(be, bd) >= 0.75 and min(be, bd) >= 0.3)
+
+
+          def eslestir(ev, dep, t, adaylar, al):
+              """adaylar içinde aynı maç: önce ayni_mac (saat farkı ≤ 6), olmazsa aynı saatteki (±20 dk) açık ara en benzer maç
+              (ad yazımı çok farklıysa: Man United - Wolves = Manchester United - Wolverhampton Wanderers). al(x) -> (ev, dep, başlama)."""
+              for x in adaylar:
+                  a, b, c = al(x)
+                  if ayni_mac(a, b, c, ev, dep, t, saat=6):
+                      return x
+              yakin = []
+              for x in adaylar:
+                  a, b, c = al(x)
+                  if abs((ts(c) - ts(t)).total_seconds()) <= 1200:
+                      yakin.append((benzerlik(a, ev) + benzerlik(b, dep), x))
+              yakin.sort(key=lambda z: -z[0])
+              if yakin and yakin[0][0] >= 0.9 and (len(yakin) == 1 or yakin[0][0] - yakin[1][0] >= 0.3):
+                  return yakin[0][1]
+              return None
+
+
+          def _degerlendir(x):
+              """Tercih tuttu mu: MS pazarları maç sonucu gelince, İY pazarları İY sonucu gelince (maç bitmeden de)."""
+              t = x.get("tercih")
+              if not t or not (x.get("iy_sonuc") if t["kod"] in _IY_PAZAR else x.get("sonuc")):
+                  return
+              e, dp = (int(v) for v in (x.get("sonuc") or "0-0").split("-"))
+              ie = ia = None
+              if x.get("iy_sonuc"):
+                  ie, ia = (int(v) for v in x["iy_sonuc"].split("-"))
+              v = pazar_gosterge(e, dp, ie, ia)[t["kod"]]
+              x["tercih_tuttu"] = None if not np.isfinite(v) else bool(v)
+
+
+          def _iy_yaz(x, ie, ia):
+              x["iy_sonuc"] = f"{ie}-{ia}"
+              if x.get("iy"):
+                  x["iy_tuttu"] = x["iy"]["tahmin"] == x["iy_sonuc"]
+              _degerlendir(x)
+
+
+          def ms_tahmini(p, esik=None):
+              k = "X" if esik is not None and p["X"] >= esik else max(("1", "X", "2"), key=lambda t: p[t])
+              return {"tahmin": k, "p": p[k]}
+
+
+          def ms_kayitli(x):
+              return (x.get("ms") or {}).get("tahmin") or ms_tahmini(x["p"])["tahmin"]
+
+
+          def _sonuc_yaz(x, e, dp, kaynak, ie=None, ia=None):
+              x["sonuc"], x["sonuc_kaynak"] = f"{e}-{dp}", kaynak
+              if x.get("p"):
+                  x["ms_tuttu"] = ms_kayitli(x) == ("1" if e > dp else "X" if e == dp else "2")
+              x["tuttu"] = x["tahmin"] == x["sonuc"]
+              x["ilk3_tuttu"] = x["sonuc"] in [y["skor"] for y in (x.get("ilk5") or [])[:3]]
+              if x.get("skor_gucu"):
+                  x["guclu_tuttu"] = x["skor_gucu"]["en_guclu"] == x["sonuc"]
+              if ie is not None:
+                  _iy_yaz(x, ie, ia)
+              else:
+                  _degerlendir(x)
+
+
+          def ozet(maclar):
+              s = [x for x in maclar if x.get("sonuc")]
+              tr = [x for x in maclar if x.get("tercih_tuttu") is not None]
+              iy = [x for x in maclar if x.get("iy_sonuc")]
+              mm = [x for x in s if x.get("p")]
+              msk = lambda x: ms_kayitli(x) == (lambda h, a: "1" if h > a else "X" if h == a else "2")(*map(int, x["sonuc"].split("-")))
+              return {"mac": len(maclar), "sonuclanan": len(s), "tuttu": sum(bool(x.get("tuttu")) for x in s),
+                      "ilk3": sum(bool(x.get("ilk3_tuttu")) for x in s), "ms": {"mac": len(mm), "tuttu": sum(msk(x) for x in mm)},
+                      "tercih": {"mac": len(tr), "tuttu": sum(bool(x["tercih_tuttu"]) for x in tr)},
+                      "iy": {"mac": len(iy), "tuttu": sum(bool(x.get("iy_tuttu")) for x in iy)}}
+
+
+          def kupon_kur(maclar, now, hedef):
+              """Farklı 2–3 maçın seçimleri (her biri SECIM_ORAN içinde); toplam tahmini iddaa oranı ≥ hedef; tutma olasılığı en yüksek.
+              İY pazarları girmez: İY sonucu yalnız football-data'dan, günler sonra gelir (testte isabet farkı yok)."""
+              from itertools import combinations
+              c = [(p, iddaa_oran(k, p), i, k) for i, x in enumerate(maclar) for k, p in x["pazar"].items() if 0 < p < 1 and k not in _IY_PAZAR]
+              c = sorted((t for t in c if SECIM_ORAN[0] <= t[1] <= SECIM_ORAN[1]), key=lambda t: -t[0])[:KUPON_ADAY]
+              en = None
+              for n in range(2, KUPON_EN_FAZLA + 1):
+                  for t in combinations(c, n):
+                      if len({x[2] for x in t}) < n or float(np.prod([x[1] for x in t])) < hedef:
+                          continue
+                      pp = float(np.prod([x[0] for x in t]))
+                      if en is None or pp > en[0]:
+                          en = (pp, t)
+              if not en:
+                  return None
+              sec = sorted(en[1], key=lambda t: maclar[t[2]]["baslama"])
+              return {"secimler": [{"id": maclar[i]["id"], "kod": k, "ad": PAZAR_AD[k], "p": round(p, 4), "oran": round(o, 2)} for p, o, i, k in sec],
+                      "p": round(en[0], 4), "oran": round(float(np.prod([t[1] for t in sec])), 2), "oran_min": hedef, "kuruldu": iso_z(now)}
+
+
+          def kayit_b365(x):
+              """Kayıttaki maçın Bet365 oranı: aynı oranlı özetin anahtarından (1/X/2 ve 2.5 Üst) ya da Bet365 kaynaklı orandan."""
+              oo = x.get("oran_ozet") or {}
+              if oo.get("anahtar"):
+                  try:
+                      h, d_, a = (float(v) for v in str(oo["anahtar"]).split("/"))
+                      return {"1": h, "X": d_, "2": a, **({"ust": float(oo["ust"])} if oo.get("ust") else {})}
+                  except ValueError:
+                      pass
+              return x.get("oran") if (x.get("oran_kaynak") or "").startswith("Bet365") else None
+
+
+          def _tazelik(x):
+              """Oranın alındığı an: kayıtta yazılıysa o; yoksa fikstür oranında football-data'nın toplama anı, diğerlerinde tahmin zamanı.
+              Yeni tahmin kaydı ancak oranı eskisinden yeni (ya da aynı) ise yazar: maça yakın alınmış oran eski fikstür oranıyla
+              ezilmez, günler önce çekilmiş oran da sonradan toplanmış fikstür oranıyla yenilenir."""
+              if x.get("oran_zamani"):
+                  return ts(x["oran_zamani"])
+              if "football-data" in (x.get("oran_kaynak") or "") or x.get("gec_tahmin"):
+                  return min(fd_toplama(x["baslama"]), ts(x.get("tahmin_zamani") or x["baslama"]))
+              return ts(x.get("tahmin_zamani") or "2000-01-01T00:00:00Z")
+
+
+          class Gunluk:
+              def __init__(self, kok):
+                  self.kok = kok
+                  os.makedirs(kok, exist_ok=True)
+                  self.gunler = {}
+
+              def oku(self, gun):
+                  if gun not in self.gunler:
+                      yol = f"{self.kok}/{gun}.json"
+                      self.gunler[gun] = json.load(open(yol)) if os.path.exists(yol) else {"tarih": gun, "maclar": []}
+                  return self.gunler[gun]
+
+              def kaydet(self, maclar, now):
+                  """Tahminleri maç gününün dosyasına yazar. Başlamış maçın tahmini asla değişmez.
+                  Ertelenen / günü değişen maç (sonucu yoksa) eski günün dosyasından yeni gününe taşınır. Güncel kaynaktan (The Odds API,
+                  ESPN) alınmış oranlı kayıt fikstür oranıyla ezilmez; böyle korunan kayıtlar döner (sayfada onlar görünsün)."""
+                  self.tum_gunler()
+                  yer = {x["id"]: (g, x) for g, d in self.gunler.items() for x in d["maclar"]}
+                  korunan = {}
+                  for m in maclar:
+                      gun = yerel_gun(m["baslama"])
+                      kayit = {k: m.get(k) for k in KAYIT_ALANLARI}
+                      if m.get("oran_analizi"):
+                          a = m["oran_analizi"]
+                          kayit["oran_ozet"] = {k_: a.get(k_) for k_ in ("toplam", "tam", "anahtar", "ust", "frekans", "neden")}
+                          kayit["oran_ozet"]["maclar"] = (a.get("maclar") or [])[:20]     # birebir maçlar (sonradan da görülsün)
+                      if m.get("bg_gecmis"):
+                          g = m["bg_gecmis"]
+                          kayit["bg_ozet"] = {k_: g.get(k_) for k_ in BG_OZET}
+                      kayit["tahmin_zamani"] = iso_z(now)
+                      g, eski = yer.get(m["id"], (None, None))
+                      if eski is not None and g != gun and not eski.get("sonuc"):
+                          self.gunler[g]["maclar"].remove(eski)
+                          eski = None
+                      if eski is None:
+                          self.oku(gun)["maclar"].append(kayit)
+                          yer[m["id"]] = (gun, kayit)
+                      elif ts(eski["baslama"]) > now and not eski.get("sonuc"):
+                          if _tazelik(kayit) >= _tazelik(eski):
+                              eski.clear(); eski.update(kayit)
+                          else:                                            # güncel kaynağın oranı fikstür oranıyla ezilmez
+                              korunan[m["id"]] = eski
+                  return korunan
+
+              def kupon_guncelle(self, now):
+                  """2'lik ve 3'lük kupon. Bir maçı başlayınca kilitli: sadece değerlendirilir."""
+                  for gun, d in self.gunler.items():
+                      d.pop("kupon", None)                                       # eski tek kupon biçimi
+                      ms = {x["id"]: x for x in d["maclar"]}
+                      acik = [x for x in d["maclar"] if x.get("pazar") and not x.get("gec_tahmin") and ts(x["baslama"]) > now]
+                      eski, yeni = d.get("kuponlar") or {}, {}
+                      for ad, hedef in KUPONLAR:
+                          k = eski.get(ad)
+                          kilitli = bool(k) and any(s_["id"] not in ms or ts(ms[s_["id"]]["baslama"]) <= now for s_ in k["secimler"])
+                          if not kilitli:
+                              yk = kupon_kur(acik, now, hedef)
+                              if yk and k and [(x["id"], x["kod"]) for x in yk["secimler"]] == [(x["id"], x["kod"]) for x in k["secimler"]]:
+                                  yk["kuruldu"] = k["kuruldu"]                       # aynı kupon: kuruluş zamanı değişmez
+                              k = yk or (k if k and k.get("tuttu") is not None else None)
+                          if k:
+                              for s_ in k["secimler"]:
+                                  x, s_["tuttu"] = ms.get(s_["id"]), None
+                                  if x and x.get("sonuc"):
+                                      e, dp = (int(v) for v in x["sonuc"].split("-"))
+                                      ie = ia = None
+                                      if x.get("iy_sonuc"):
+                                          ie, ia = (int(v) for v in x["iy_sonuc"].split("-"))
+                                      v = pazar_gosterge(e, dp, ie, ia)[s_["kod"]]
+                                      s_["tuttu"] = None if not np.isfinite(v) else bool(v)
+                              durum = [s_["tuttu"] for s_ in k["secimler"]]
+                              k["tuttu"] = False if False in durum else (True if all(v is True for v in durum) else None)
+                              yeni[ad] = k
+                      d["kuponlar"] = yeni
+
+              def son_gunler(self, now, n=4):
+                  b = now.astimezone(TZ).date()
+                  return [(b - timedelta(days=i)).isoformat() for i in range(n)]
+
+              def eksik_sonuclu_ligler(self, now):
+                  ligler = set()
+                  for gun in self.son_gunler(now):
+                      for x in self.oku(gun)["maclar"]:
+                          t = ts(x["baslama"])
+                          if not x.get("sonuc") and now - timedelta(days=3) < t < now - timedelta(hours=2, minutes=15):
+                              ligler.add(x["lig_key"])
+                  return ligler
+
+              def sonuc_isle(self, skorlar, now):
+                  bitmis = {s["id"]: s for s in skorlar if s.get("completed") and s.get("scores")}
+                  n = 0
+                  for gun in self.son_gunler(now):
+                      for x in self.oku(gun)["maclar"]:
+                          s = bitmis.get(x["id"])
+                          if s is None and str(x["id"]).startswith("fd-"):          # geç tahmin: API kimliği yok, adla eşle
+                              s = next((v for v in bitmis.values() if ayni_mac(x["ev"], x["dep"], x["baslama"],
+                                                                                v["home_team"], v["away_team"], v["commence_time"])), None)
+                              if s is not None:
+                                  s = dict(s, scores=[{"name": x["ev"] if v["name"] == s["home_team"] else x["dep"], "score": v["score"]}
+                                                      for v in s["scores"]])
+                          if not s or x.get("sonuc") or ts(x["baslama"]) > now - timedelta(minutes=100):   # bitmesi imkânsız maç
+                              continue
+                          if x.get("lig_key") in UEFA and 2 <= ts(x["baslama"]).month <= 8:   # eleme turu: uzatma skoru 90 dk değil
+                              continue
+                          sk = {v["name"]: v["score"] for v in s["scores"]}
+                          try:
+                              e, dp = int(float(sk[x["ev"]])), int(float(sk[x["dep"]]))
+                          except (KeyError, ValueError, TypeError):
+                              continue
+                          _sonuc_yaz(x, e, dp, "odds-api")
+                          n += 1
+                  return n
+
+              def espn_gerekli(self, now):
+                  """ESPN'e sorulacak ligler ve gün aralığı: başlamış, İY ya da maç sonucu eksik maçlar (son 4 gün)."""
+                  lig, gunler = set(), []
+                  for gun in self.son_gunler(now):
+                      for x in self.oku(gun)["maclar"]:
+                          t = ts(x["baslama"])
+                          if x.get("lig_key") in ESPN and ((not x.get("sonuc") and t < now - timedelta(minutes=105)) or
+                                                           (not x.get("iy_sonuc") and t < now - timedelta(minutes=47))):
+                              lig.add(x["lig_key"]); gunler.append(gun)
+                  return lig, (min(gunler), max(gunler)) if gunler else None
+
+              def sonuc_isle_espn(self, olaylar, now, kaynak="espn"):
+                  """ESPN (ücretsiz): biten maçın sonucu + İY; oynanan maçın İY skoru devre arasından sonra. Dönüş: işlenen kayıt sayısı."""
+                  n = 0
+                  for gun in self.son_gunler(now):
+                      for x in self.oku(gun)["maclar"]:
+                          if (x.get("sonuc") and x.get("iy_sonuc")) or ts(x["baslama"]) > now or x.get("lig_key") not in olaylar:
+                              continue
+                          o = espn_esle(x, olaylar[x["lig_key"]])
+                          if o is None or o["iptal"]:
+                              continue
+                          if o["bitti"] and not x.get("sonuc"):
+                              _sonuc_yaz(x, *o["skor"], kaynak, *(o["iy"] or (None, None)))
+                              n += 1
+                          elif o["iy"] and not x.get("iy_sonuc") and (not o["bitti"] or x["sonuc"] == "{}-{}".format(*o["skor"])):
+                              _iy_yaz(x, *o["iy"])
+                              n += 1
+                  return n
+
+              def tum_gunler(self):
+                  for yol in sorted(glob.glob(f"{self.kok}/20??-??-??.json")):
+                      self.oku(os.path.basename(yol)[:-5])
+                  return list(self.gunler)
+
+              def sonuc_isle_fd(self, df, now):
+                  """Yedek: football-data arşivinden sonuç (API 3 günden eskiyi vermez). Tarih ±1 gün + lig + takım adı benzerliği."""
+                  if df is None:
+                      return 0
+                  kodlar = {k: v[1] for k, v in LIGLER.items()}
+                  n = 0
+                  for gun in self.tum_gunler():
+                      for x in self.oku(gun)["maclar"]:
+                          t0 = ts(x["baslama"])
+                          if t0 > now - timedelta(hours=2, minutes=15) or (x.get("sonuc") and (x.get("iy_sonuc") or t0 < now - timedelta(days=30))):
+                              continue
+                          g = pd.Timestamp(gun)
+                          c = df[(df.lig == kodlar.get(x["lig_key"])) & (df.tarih >= g - pd.Timedelta(days=1)) & (df.tarih <= g + pd.Timedelta(days=1))]
+                          if c.empty:
+                              continue
+                          pu = [(benzerlik(x["ev"], r.ev), benzerlik(x["dep"], r.dep), r) for r in c.itertuples()]
+                          be, bd, r = max(pu, key=lambda t: t[0] + t[1])
+                          if (be + bd >= 1.3) or (max(be, bd) >= 0.75 and min(be, bd) >= 0.3):
+                              iy_var = np.isfinite(r.ihg) and np.isfinite(r.iag)
+                              if not x.get("sonuc"):
+                                  _sonuc_yaz(x, int(r.hg), int(r.ag), "football-data", *((int(r.ihg), int(r.iag)) if iy_var else (None, None)))
+                                  n += 1
+                              elif iy_var and x["sonuc"] == f"{int(r.hg)}-{int(r.ag)}":      # API'den gelen sonuca İY eklenir
+                                  _iy_yaz(x, int(r.ihg), int(r.iag))
+                  return n
+
+              def yaz(self):
+                  for gun, d in self.gunler.items():
+                      yol = f"{self.kok}/{gun}.json"
+                      if d["maclar"]:
+                          d["maclar"].sort(key=lambda x: x["baslama"])
+                          d["ozet"] = ozet(d["maclar"])
+                          json.dump(d, open(yol, "w"), ensure_ascii=False, separators=(",", ":"))
+                      elif os.path.exists(yol):                                  # tüm maçları başka güne taşındı
+                          os.remove(yol)
+                  gunler, hepsi = [], []
+                  for yol in sorted(glob.glob(f"{self.kok}/20??-??-??.json")):
+                      d = json.load(open(yol))
+                      gunler.append({"tarih": d["tarih"], **ozet(d["maclar"]),
+                                     "kuponlar": {a: {"tuttu": k.get("tuttu"), "p": k["p"], "n": len(k["secimler"]), "oran": k["oran"]}
+                                                  for a, k in (d.get("kuponlar") or {}).items()}})
+                      hepsi += d["maclar"]
+                  toplam = ozet(hepsi)
+                  toplam["kuponlar"] = {}
+                  for a, _ in KUPONLAR:
+                      kd = [g["kuponlar"][a] for g in gunler if a in g["kuponlar"] and g["kuponlar"][a]["tuttu"] is not None]
+                      toplam["kuponlar"][a] = {"gun": len(kd), "tuttu": sum(bool(x["tuttu"]) for x in kd)}
+                  json.dump({"gunler": gunler[::-1], "toplam": toplam}, open(f"{self.kok}/index.json", "w"),
+                            ensure_ascii=False, separators=(",", ":"))
+
+
+          TSDB = {"soccer_turkey_super_league": "4339", "soccer_epl": "4328", "soccer_spain_la_liga": "4335",
+                  "soccer_germany_bundesliga": "4331", "soccer_italy_serie_a": "4332", "soccer_france_ligue_one": "4334",
+                  "soccer_netherlands_eredivisie": "4337", "soccer_portugal_primeira_liga": "4344", "soccer_efl_champ": "4329",
+                  "soccer_spain_segunda_division": "4400", "soccer_germany_bundesliga2": "4399", "soccer_italy_serie_b": "4394",
+                  "soccer_france_ligue_two": "4401", "soccer_uefa_champs_league": "4480", "soccer_uefa_europa_league": "4481",
+                  "soccer_uefa_europa_conference_league": "5071"}
+
+
+          def tsdb_cozumle(veri):
+              """TheSportsDB (ücretsiz anahtar 123): ligin son maçları. İY yok; yalnız maç sonucu."""
+              out = []
+              for e in (veri or {}).get("events") or []:
+                  try:
+                      h, a = e.get("intHomeScore"), e.get("intAwayScore")
+                      t = e.get("strTimestamp") or f"{e['dateEvent']}T{(e.get('strTime') or '00:00:00')[:8]}"
+                      t = t if ("+" in t[10:] or t.endswith("Z")) else t + "+00:00"
+                      durum = str(e.get("strStatus") or "")
+                      iptal = str(e.get("strPostponed") or "").lower() == "yes" or any(w in durum.upper() for w in ("POSTP", "CANC", "ABAND"))
+                      uz = durum.upper() in ("AET", "PEN", "AP") or "extra" in durum.lower() or "pen" in durum.lower()
+                      bitti = h not in (None, "") and a not in (None, "") and not iptal and not uz and (durum in ("", "FT")
+                                                                                                         or "finish" in durum.lower())
+                      out.append({"id": str(e.get("idEvent")), "ev": [e["strHomeTeam"]], "dep": [e["strAwayTeam"]], "baslama": t,
+                                  "durum": "post" if bitti else durum, "bitti": bitti, "iptal": iptal,
+                                  "skor": (int(h), int(a)) if bitti else (0, 0), "iy": None, "dakika": None})
+                  except (KeyError, TypeError, ValueError):
+                      continue
+              return out
+
+
+          def tsdb_getir(lid):
+              if os.environ.get("MOCK_TSDB"):
+                  return json.load(open(os.environ["MOCK_TSDB"])).get(lid, {"events": []})
+              if os.environ.get("MOCK_ODDS"):
+                  return {"events": []}
+              url = f"https://www.thesportsdb.com/api/v1/json/123/eventspastleague.php?id={lid}"
+              with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=25) as r:
+                  return json.load(r)
+
+
+          def espn_sonuclari(gk, now):
+              """Eksik sonuç/İY olan ligler: önce ESPN (canlı, İY dahil), ulaşılamayan ya da hâlâ eksik kalan liglerde TheSportsDB
+              (ücretsiz, yalnız MS). Lig başına 1-2 istek, kredi yok. Dönüş: (işlenen, hiçbir kaynaktan alınamayan ligler)."""
+              lig, ara = gk.espn_gerekli(now)
+              if not lig:
+                  return 0, []
+              g1 = (datetime.strptime(ara[0], "%Y-%m-%d") - timedelta(days=1)).strftime("%Y%m%d")
+              g2 = datetime.strptime(ara[1], "%Y-%m-%d").strftime("%Y%m%d")
+              olaylar, hata = {}, {}
+              for k in [k for k in LIGLER if k in lig]:
+                  try:
+                      olaylar[k] = espn_cozumle(espn_getir(ESPN[k], g1, g2))
+                  except Exception as e:
+                      hata[k] = f"ESPN {getattr(e, 'code', '')} {str(e)[:80]}".strip()
+              n = gk.sonuc_isle_espn(olaylar, now)
+              lig2, _ = gk.espn_gerekli(now)                                  # ESPN sonrası hâlâ eksik olanlar
+              olay2 = {}
+              for k in [k for k in LIGLER if k in lig2 and k in TSDB]:
+                  try:
+                      olay2[k] = tsdb_cozumle(tsdb_getir(TSDB[k]))
+                      if olay2[k]:
+                          hata.pop(k, None)
+                  except Exception as e:
+                      hata[k] = (hata.get(k, "") + f" · TheSportsDB {getattr(e, 'code', '')} {str(e)[:80]}").strip(" ·")
+              n += gk.sonuc_isle_espn(olay2, now, "thesportsdb")
+              for k, v in hata.items():
+                  print(f"Sonuç kaynağı hatası {LIGLER[k][0]}: {v}", file=sys.stderr)
+              return n, [LIGLER[k][0] for k in hata]
+
+
+          ESPN_AD = {LIGLER[k][0]: v for k, v in ESPN.items()}             # sayfa canlı skor için: lig adı -> ESPN kodu
+
+
+          def sadece_sonuclar(now, kapsam):
+              """Kredisiz çalıştırma (zamanlanmış ya da elle): The Odds API'ye hiç gidilmez. football-data (bu sezon) ve ESPN'den
+              sonuç ve İY işlenir, kuponlar değerlendirilir; sayfa verisi bir önceki yayından (ONCEKI) korunur."""
+              gk = Gunluk(os.environ.get("GUNLUK", "gunluk"))
+              kok = os.environ.get("GECMIS", "gecmis")
+              _, ham = arsiv_yukle(kok) if os.path.isdir(kok) else (None, None)
+              fd = gk.sonuc_isle_fd(ham, now)
+              es, hata = espn_sonuclari(gk, now)
+              gk.tum_gunler()
+              gk.kupon_guncelle(now)
+              gk.yaz()
+              os.makedirs("site", exist_ok=True)
+              import shutil
+              shutil.copytree(gk.kok, "site/gunluk", dirs_exist_ok=True)
+              veri = None
+              try:
+                  veri = json.load(open(os.environ.get("ONCEKI", "onceki.json")))
+                  if not isinstance(veri, dict) or "guncelleme" not in veri:
+                      veri = None
+              except Exception:
+                  pass
+              if veri is None:                                                # önceki yayın yok: oransız boş sayfa verisi
+                  veri = {"guncelleme": iso_z(now), "bugun": "", "calistir_url": None, "lig_sira": LIG_SIRA, "maclar": [], "tahminsiz": [],
+                          "kredi_yetmedi": []}
+              veri.update({"sonuc_kontrol": iso_z(now), "espn": ESPN_AD, "espn_hata": hata})
+              json.dump(veri, open("site/tahminler.json", "w"), ensure_ascii=False, indent=1, default=float)
+              print(f"Sonuçlar ({kapsam}): football-data {fd}, ESPN/TheSportsDB {es} kayıt işlendi · The Odds API kredisi harcanmadı" +
+                    (f" · sonucu alınamayan ligler: {', '.join(hata)}" if hata else ""))
+
+
+          def main():
+              now = simdi_utc()
+              kapsam = os.environ.get("KAPSAM", "bugün")
+              if "sonuç" in kapsam:
+                  return sadece_sonuclar(now, kapsam)
+              bugun = now.astimezone(TZ).date()
+              gun_bas = datetime(bugun.year, bugun.month, bugun.day, tzinfo=TZ).astimezone(timezone.utc)
+              gun_son, yarin_son = gun_bas + timedelta(days=1), gun_bas + timedelta(days=2)
+              bas = max(now, gun_bas)
+              tahmin_son = yarin_son if "yarın" in kapsam else gun_son        # 'bugün ve yarın' daha fazla kredi harcar
+              if "yakın" in kapsam:                                          # maç öncesi tazeleme: sadece 3 saat içindeki maçlar
+                  tahmin_son = min(gun_son, now + timedelta(hours=3))
+
+              kok = os.environ.get("GECMIS", "gecmis")
+              df, ham = arsiv_yukle(kok) if os.path.isdir(kok) else (None, None)
+              ist = istatistik(df) if df is not None and len(df) > 5000 else None
+              analiz = OranAnalizi(df) if df is not None and len(df) > 1000 else None
+              kal = kalibrasyon(df) if df is not None else None
+              print(f"arşiv: {0 if df is None else len(df)} maç", file=sys.stderr)
+              if ist:
+                  print(f"son 3 sezon: tahmin skoru {ist['genel_isabet']:.3f}, MS {ist['ms_isabet']:.3f}, "
+                        f"skor ile MS farklı taraf {ist['skor_ms_farkli']:.3f}", file=sys.stderr)
+
+              secim = os.environ.get("LIGLER_SECIM", "1. ve 2. ligler")
+              secili = {k for k in LIGLER if k not in IKINCI or "2." in secim}   # 'sadece 1. ligler' -> 2. ligler hiç işlenmez
+              mod = (os.environ.get("ORAN_KAYNAGI") or "otomatik").strip()
+              if mod.startswith("sadece"):
+                  ucretsiz_once, kredi_izin = True, False
+              elif mod.startswith("The Odds"):
+                  ucretsiz_once, kredi_izin = False, True
+              else:                                                         # otomatik: tazelemede ('yakın maçlar') güncel oran önce
+                  ucretsiz_once, kredi_izin = "yakın" not in kapsam, True
+              api = Api()
+              api_hata = None
+              try:
+                  aktif = {s["key"] for s in api.get("/sports")}
+              except Exception as e:                                        # anahtar yok, kota bitti ya da ulaşılamadı: ücretsiz kaynaklarla
+                  aktif, api_hata = set(), (f"{getattr(e, 'code', '')} {str(e)[:80]}".strip() or type(e).__name__)
+                  print(f"The Odds API kullanılamadı ({api_hata}): yalnız ücretsiz oranlar", file=sys.stderr)
+              ligler = [k for k in LIGLER if k in aktif and k in secili]    # LIGLER sırası: kredi azsa önce 1. ligler
+              etk = {}
+              for k in ligler:                                              # ücretsiz
+                  try:
+                      etk[k] = api.get(f"/sports/{k}/events", dateFormat="iso")
+                  except Exception as e:
+                      print(f"{k} events: {e}", file=sys.stderr); etk[k] = []
+
+              fk = fikstur_oku(os.environ.get("FIKSTUR", "fikstur.csv"))        # ücretsiz: Bet365 oranları (football-data)
+              gk = Gunluk(os.environ.get("GUNLUK", "gunluk"))
+              kayitli = gk.oku(bugun.isoformat())["maclar"]
+
+              def fikstur_bul(k, e_ev, e_dep, e_t):
+                  """Maçın fikstürdeki (Bet365 oranlı) karşılığı."""
+                  return eslestir(e_ev, e_dep, e_t, [f for f in fk if f["lig_key"] == k], lambda f: (f["ev"], f["dep"], f["baslama"]))
+
+              espn_or = {}
+
+              def espn_oranlari(k):
+                  """ESPN'deki maç öncesi oranlar: lig başına tek istek (ücretsiz); ulaşılamazsa boş."""
+                  if k not in espn_or:
+                      espn_or[k] = []
+                      if k in ESPN:
+                          try:
+                              g1, g2 = (bas - timedelta(days=1)).strftime("%Y%m%d"), tahmin_son.strftime("%Y%m%d")
+                              espn_or[k] = espn_oran_coz(espn_getir(ESPN[k], g1, g2))
+                          except Exception as e:
+                              print(f"ESPN oranı alınamadı ({LIGLER[k][0]}): {str(e)[:80]}", file=sys.stderr)
+                  return espn_or[k]
+
+              def ucretsiz_oran(k, ev_ad, dep_ad, t):
+                  f = fikstur_bul(k, ev_ad, dep_ad, t)
+                  if f:
+                      return f["oran"], f["kaynak"]
+                  o = espn_esle({"ev": ev_ad, "dep": dep_ad, "baslama": t}, espn_oranlari(k))
+                  return (o["oran"], f"{o['saglayici']} · ESPN") if o else None
+
+              # 1) penceredeki (henüz başlamamış) maçların oranı: ücretsiz (fikstür Bet365, ESPN) ya da The Odds API, seçime göre sırayla
+              pencere = {k: [e for e in etk[k] if bas < ts(e["commence_time"]) <= tahmin_son] for k in ligler}
+              secilen, atlanan_k = {}, []
+
+              def ucretli(istek):
+                  for k, evs in istek.items():
+                      if not evs or not kredi_izin or api_hata:
+                          continue
+                      if api.kalan is not None and api.kalan < 2:                # kredi bitti: kalan ligler atlanır, çalışma bozulmaz
+                          atlanan_k.append(k); continue
+                      try:
+                          olaylar = api.get(f"/sports/{k}/odds", regions="eu", markets="h2h,totals", oddsFormat="decimal",
+                                            dateFormat="iso", commenceTimeFrom=iso_z(bas), commenceTimeTo=iso_z(tahmin_son))
+                      except Exception as e:
+                          print(f"{k} odds: {e}", file=sys.stderr); continue
+                      ids = {e["id"] for e in evs}
+                      for ev in olaylar:
+                          o = ortalama_oranlar(ev) if ev.get("id") in ids else None
+                          if o:
+                              secilen[ev["id"]] = (o, f"The Odds API · {o['kitap']} şirket ort.")
+
+              def ucretsiz(istek):
+                  for k, evs in istek.items():
+                      for e in evs:
+                          r = ucretsiz_oran(k, e["home_team"], e["away_team"], e["commence_time"])
+                          if r:
+                              secilen[e["id"]] = r
+
+              eksikler = lambda: {k: [e for e in v if e["id"] not in secilen] for k, v in pencere.items()}
+              if ucretsiz_once:
+                  ucretsiz(pencere); ucretli(eksikler())
+              else:
+                  ucretli(pencere); ucretsiz(eksikler())
+
+              def mac(kimlik, k, t, ev_ad, dep_ad, oran, kaynak):
+                  f = fikstur_bul(k, ev_ad, dep_ad, t) if k not in UEFA else None   # birebir oran geçmişi için Bet365
+                  return {"id": kimlik, "lig": LIGLER[k][0], "lig_key": k, "baslama": t, "ev": ev_ad, "dep": dep_ad, "oran": oran,
+                          "oran_kaynak": kaynak, "oran_zamani": iso_z(min(fd_toplama(t), now) if "football-data" in kaynak else now),
+                          **tahmin(oran, ist, analiz, kal, f["b365"] if f else None)}
+
+              maclar = [mac(e["id"], k, e["commence_time"], e["home_team"], e["away_team"], *secilen[e["id"]])
+                        for k, evs in pencere.items() for e in evs if e["id"] in secilen]
+              kalan_eksik = eksikler()
+              atlanan = [LIGLER[k][0] for k in atlanan_k if kalan_eksik.get(k)]    # kredi yetmedi ve ücretsiz oran da yok
+              oransiz = sorted({LIGLER[k][0] for k, v in kalan_eksik.items() if v} - set(atlanan),
+                               key=lambda a: LIG_SIRA.index(a) if a in LIG_SIRA else 99)
+
+              # 1a) The Odds API'nin listelemediği ligler (ulaşılamadı, lig kapalı, etkinlik listesi alınamadı): fikstür (Bet365),
+              #     UEFA'da ESPN. Aynı maçın önceki kaydı varsa onun kimliği ve adları kullanılır (çift kayıt olmasın).
+              al = lambda x: (x["ev"], x["dep"], x["baslama"])
+
+              for k in [k for k in LIGLER if k in secili and not etk.get(k)]:
+                  if k in UEFA:
+                      aday = [(o["ev"][0], o["dep"][0], iso_z(ts(o["baslama"])), o["oran"], f"{o['saglayici']} · ESPN", f"espn-{o['id']}")
+                              for o in espn_oranlari(k) if o["baslama"] and o["ev"] and o["dep"]]
+                  else:
+                      aday = [(f["ev"], f["dep"], f["baslama"], f["oran"], f["kaynak"], fd_kimlik(f)) for f in fk if f["lig_key"] == k]
+                  for ev_ad, dep_ad, t, oran, kaynak, yedek in aday:
+                      if not (bas < ts(t) <= tahmin_son) or eslestir(ev_ad, dep_ad, t, [m for m in maclar if m["lig_key"] == k], al):
+                          continue
+                      x = eslestir(ev_ad, dep_ad, t, [x for x in gk.oku(yerel_gun(t))["maclar"] if x.get("lig_key") == k], al)
+                      if x:                                                  # önceki kaydın kimliği ve adları: çift kayıt olmasın
+                          yedek, ev_ad, dep_ad = x["id"], x["ev"], x["dep"]
+                      maclar.append(mac(yedek, k, t, ev_ad, dep_ad, oran, kaynak))
+              maclar.sort(key=lambda m: m["baslama"])
+
+              # 1b) veri çekilmeden önce başlamış bugünkü maçlar: football-data fikstüründeki maç öncesi oranlarla (ücretsiz)
+              gec = []
+              for f in fk:
+                  if (f["lig_key"] not in secili or yerel_gun(f["baslama"]) != bugun.isoformat() or ts(f["baslama"]) > now
+                          or eslestir(f["ev"], f["dep"], f["baslama"], [x for x in kayitli + maclar + gec if x.get("lig_key") == f["lig_key"]], al)):
+                      continue
+                  canli = eslestir(f["ev"], f["dep"], f["baslama"], etk.get(f["lig_key"], []),       # oynanıyorsa API kimliği ve adları
+                                   lambda e: (e["home_team"], e["away_team"], e["commence_time"]))
+                  if canli:
+                      kimlik, ev_, dep_, bas_ = canli["id"], canli["home_team"], canli["away_team"], canli["commence_time"]
+                  else:
+                      kimlik, ev_, dep_, bas_ = fd_kimlik(f), f["ev"], f["dep"], f["baslama"]
+                  if any(x["id"] == kimlik for x in kayitli):
+                      continue
+                  gec.append({"id": kimlik, "lig": LIGLER[f["lig_key"]][0], "lig_key": f["lig_key"], "baslama": bas_, "ev": ev_, "dep": dep_,
+                              "oran": f["oran"], "oran_kaynak": f["kaynak"], "oran_zamani": iso_z(min(fd_toplama(f["baslama"]), now)),
+                              "gec_tahmin": True, **tahmin(f["oran"], ist, analiz, kal, f["b365"])})
+              maclar = sorted(maclar + gec, key=lambda m: m["baslama"])
+
+              # 2) tahminsiz maç listesi (ücretsiz, oransız): bugün ve yarın başlayacak, bu çalıştırmada oranı çekilmemiş maçlar
+              #    (eskiden yalnız yarın: 'yakın maçlar' ya da kredi bitince bugünün kalan maçları sayfada hiç görünmüyordu)
+              tahminli = {m["id"] for m in maclar}
+              tahminsiz = sorted(({"id": e["id"], "lig": LIGLER[k][0], "baslama": e["commence_time"], "ev": e["home_team"], "dep": e["away_team"]}
+                                  for k, ev in etk.items() for e in ev
+                                  if now < ts(e["commence_time"]) <= yarin_son and e["id"] not in tahminli),
+                                 key=lambda x: x["baslama"])
+
+              # 3) günlük kayıt + biten maçların sonuçları: football-data ve ESPN (ücretsiz), hâlâ eksik kalan ligler için API (lig başına 2 kredi)
+              korunan = gk.kaydet(maclar, now)                             # güncel oranlı kayıt korunduysa sayfada o görünür
+              # Beklenen golü aynı geçmiş maçlar, bu çalıştırmada tahmini yenilenmeyen kayıtlara da (başlamış, oranı korunmuş, v22
+              # öncesi): bütün günlerde kayda özet; dün, bugün ve yarın için son maçlar listesiyle birlikte sayfa verisine.
+              bg_harita = {}
+              if analiz is not None:
+                  yeni = {m["id"] for m in maclar if m["id"] not in korunan}
+                  yakin = {(bugun + timedelta(days=i)).isoformat() for i in (-1, 0, 1)}
+                  for gun, d in gk.gunler.items():
+                      for x in d["maclar"]:
+                          if x["id"] in yeni or not (x.get("beklenen_gol") and (x.get("oran") or {}).get("1")):
+                              continue
+                          if x.get("bg_ozet") and "ortak" in x["bg_ozet"] and gun not in yakin:
+                              continue
+                          g = analiz.bg_bul(x["beklenen_gol"], x["oran"], kayit_b365(x))
+                          x["bg_ozet"] = {k_: g.get(k_) for k_ in BG_OZET}
+                          if gun in yakin:
+                              bg_harita[x["id"]] = g
+              ksay = {}
+              for m in [korunan.get(m["id"], m) for m in maclar]:
+                  s = m.get("oran_kaynak") or ("football-data" if m.get("gec_tahmin") else "The Odds API")
+                  t_ = "ESPN" if s.endswith("ESPN") else s.split(" · ")[0]
+                  ksay[t_] = ksay.get(t_, 0) + 1
+              islenen = gk.sonuc_isle_fd(ham, now)
+              n_espn, espn_hata = espn_sonuclari(gk, now)
+              islenen += n_espn
+              eksik = gk.eksik_sonuclu_ligler(now)
+              for k in [k for k in LIGLER if k in eksik and k in secili and kredi_izin and not api_hata]:
+                  if api.kalan is not None and api.kalan < 10:
+                      print("kredi az, sonuçlar atlandı", file=sys.stderr); break
+                  try:
+                      islenen += gk.sonuc_isle(api.get(f"/sports/{k}/scores", daysFrom=3, dateFormat="iso"), now)
+                  except Exception as e:
+                      print(f"{k} scores: {e}", file=sys.stderr)
+              gk.tum_gunler()
+              gk.kupon_guncelle(now)
+              gk.yaz()
+
+              os.makedirs("site", exist_ok=True)
+              import shutil
+              shutil.copytree(gk.kok, "site/gunluk", dirs_exist_ok=True)
+              wf = os.environ.get("GITHUB_WORKFLOW_REF", "")              # sahip/depo/.github/workflows/dosya.yml@refs/heads/main
+              calistir = (f"https://github.com/{os.environ.get('GITHUB_REPOSITORY')}/actions/workflows/{wf.split('@')[0].rsplit('/', 1)[-1]}"
+                          if wf and os.environ.get("GITHUB_REPOSITORY") else None)
+              json.dump({"guncelleme": iso_z(now), "bugun": bugun.isoformat(), "calistir_url": calistir,
+                         "kalan_kredi": ("test" if api.mock is not None else api.kalan), "harcanan_kredi": api.harcanan, "kapsam": kapsam,
+                         "ligler_secim": secim, "lig_sira": LIG_SIRA, "kredi_yetmedi": atlanan, "bg": bg_harita,
+                         "oran_kaynagi": mod, "oran_kaynak_sayi": ksay, "oransiz_ligler": oransiz, "odds_api_hata": api_hata,
+                         "istatistik": ist, "arsiv_mac": 0 if df is None else int(len(df)), "maclar": [m for m in maclar if m["id"] not in korunan], "tahminsiz": tahminsiz,
+                         "sonuc_kontrol": iso_z(now), "espn": ESPN_AD, "espn_hata": espn_hata,
+                         "tercih_kural": {"oran_min": ORAN_MIN, "p_min": P_MIN, "kupon_secim_oran": SECIM_ORAN, "kalibrasyon_mac": kal["mac"] if kal else 0}},
+                        open("site/tahminler.json", "w"), ensure_ascii=False, indent=1, default=float)
+              nb = sum(yerel_gun(m["baslama"]) == bugun.isoformat() for m in maclar)
+              print(f"Tahmin: bugün {nb} maç{f' (başlamış {len(gec)} maç geç tahmin)' if gec else ''}, yarın {len(maclar) - nb} maç · tahminsiz maç {len(tahminsiz)} · "
+                    f"oran kaynağı ({mod}): {', '.join(f'{k} {n}' for k, n in ksay.items()) or 'yok'} · "
+                    f"{islenen} sonuç işlendi · bu çalıştırma {api.harcanan} kredi, kalan {api.kalan}" +
+                    (f" · kredi yetmedi: {', '.join(atlanan)}" if atlanan else "") +
+                    (f" · oranı bulunamayan: {', '.join(oransiz)}" if oransiz else "") +
+                    (f" · {len(korunan)} maçta önceki güncel oran korundu" if korunan else "") +
+                    (f" · The Odds API kullanılamadı: {api_hata}" if api_hata else ""))
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          cat > site/index.html <<'HTMLEOF'
+          <!DOCTYPE html>
+          <html lang="tr">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Skor Tahmin Bülteni</title>
+          <link rel="preconnect" href="https://fonts.googleapis.com">
+          <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+          <style>
+          /* VOICE work: a research desk's daily coverage sheet, sober and exact
+             IDEA every match carries an analyst-style call (MS 1/X/2), a recommendation (tercih) and a track record
+             PICTURE the day's pick ribbon: one square per tercih, filled green or red as results arrive
+             COLOUR white ground, black ink, one sober blue (#0b4da2) for calls and the header band; green/red only for hit/miss
+             TYPE Inter Tight 700 for titles and figures + Inter for text
+             LAYOUT blue band, sticky tabs, day title + figure strip + ribbon, filters, picks table, league panels of ruled rows */
+          :root{color-scheme:light dark;--bg:light-dark(#ffffff,#0e1218);--panel:light-dark(#ffffff,#151a21);--soft:light-dark(#f4f6f9,#1a2029);--ink:light-dark(#0a0a0a,#e9edf2);--mute:light-dark(#5b6470,#98a2ae);--line:light-dark(#e2e6eb,#262d37);--blue:light-dark(#0b4da2,#6ea3f5);--band:light-dark(#0b4da2,#0f2a52);--ok:light-dark(#137a4b,#4cc38a);--no:light-dark(#c02a1e,#f0776c)}
+          :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+          *{box-sizing:border-box;min-width:0}
+          body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip;-webkit-text-size-adjust:100%}
+          h1,h2,h3,.fig-n,.skor{font-family:"Inter Tight",Inter,system-ui,sans-serif;letter-spacing:-.02em}
+          a{color:inherit}
+          button{font:inherit;color:inherit}
+          :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+          .wrap{max-width:960px;margin:0 auto;padding-left:max(16px,4vw);padding-right:max(16px,4vw)}
+          .ok{color:var(--ok)}.no{color:var(--no)}.mute{color:var(--mute)}tr.ortak td{background:var(--soft)}.ortak-not{border-left:3px solid var(--ok);padding-left:8px}
+          .num{font-variant-numeric:tabular-nums;white-space:nowrap}
+          @media (prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
+          </style>
+          <style>
+          .top{background:var(--band);color:#fff}
+          .top .wrap{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 16px;align-items:center;padding-top:18px;padding-bottom:16px}
+          .top h1{margin:0;font-size:clamp(24px,6vw,30px);line-height:1.1}
+          .top p{margin:2px 0 0;font-size:14px;color:#d9e4f5}
+          .cek{display:inline-flex;align-items:center;min-height:44px;padding:0 18px;border-radius:8px;background:#fff;color:#0b4da2;font-weight:600;text-decoration:none;white-space:nowrap}
+          .cek[hidden]{display:none}
+          .sekme{position:sticky;top:0;z-index:5;background:var(--panel);border-bottom:1px solid var(--line)}
+          .sekme .wrap{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
+          .sekme button{min-height:48px;border:0;background:none;color:var(--mute);font-weight:600;font-size:15px;cursor:pointer;border-bottom:2px solid transparent}
+          .sekme button[aria-selected=true]{color:var(--ink);border-bottom-color:var(--blue)}
+          main{padding-bottom:28px}
+          h2{font-size:clamp(28px,7vw,36px);line-height:1.05;margin:22px 0 4px}
+          .alt-baslik{margin:0 0 14px;color:var(--mute);font-size:14px}
+          .geri{display:inline-block;margin-top:14px;font-size:14px;color:var(--blue);text-decoration:none;font-weight:600}
+          .bant{border:1px solid var(--line);border-left:3px solid var(--blue);background:var(--soft);padding:10px 12px;margin:10px 0;font-size:14.5px;border-radius:6px}
+          .bant a{font-weight:600;color:var(--blue)}
+          </style>
+          </head>
+          <body>
+          <header class="top">
+           <div class="wrap">
+            <div><h1>Skor tahmin bülteni</h1><p id="meta">Yükleniyor…</p></div>
+            <a class="cek" id="cek" target="_blank" rel="noopener" hidden>Yeni veri çek</a>
+           </div>
+          </header>
+          <nav class="sekme" aria-label="Gün"><div class="wrap" role="tablist">
+           <button role="tab" data-s="dun" aria-selected="false">Dün</button>
+           <button role="tab" data-s="bugun" aria-selected="true">Bugün</button>
+           <button role="tab" data-s="yarin" aria-selected="false">Yarın</button>
+           <button role="tab" data-s="gecmis" aria-selected="false">Geçmiş</button>
+          </div></nav>
+          <style>
+          .fig{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border:1px solid var(--line);border-radius:10px;background:var(--panel);margin:4px 0 10px}
+          .fig>div{padding:10px 12px;border-left:1px solid var(--line)}
+          .fig>div:first-child{border-left:0}
+          .fig dt{font-size:13px;color:var(--mute)}
+          .fig dd{margin:0}
+          .fig-n{font-size:clamp(20px,5.6vw,26px);font-weight:700;line-height:1.15}
+          .fig-n small{font:500 13px Inter,system-ui,sans-serif;color:var(--mute);letter-spacing:0;margin-left:4px}
+          @media (max-width:430px){.fig{grid-template-columns:repeat(2,minmax(0,1fr))}.fig>div:nth-child(3){border-left:0}.fig>div:nth-child(n+3){border-top:1px solid var(--line)}}
+          .serit{display:flex;flex-wrap:wrap;gap:4px;margin:2px 0 4px}
+          .serit button{width:18px;height:18px;padding:0;border-radius:3px;border:1.5px solid var(--mute);background:none;cursor:pointer}
+          .serit button.t{background:var(--ok);border-color:var(--ok)}
+          .serit button.y{background:var(--no);border-color:var(--no)}
+          .serit-not{font-size:13px;color:var(--mute);margin:0 0 12px}
+          .filtre{display:flex;gap:6px;overflow-x:auto;margin:6px calc(-1*max(16px,4vw)) 8px;padding:2px max(16px,4vw) 4px;scrollbar-width:none}
+          .filtre::-webkit-scrollbar{display:none}
+          .filtre button{flex:none;min-height:38px;padding:0 12px;border:1px solid var(--line);border-radius:8px;background:var(--panel);font-size:14px;font-weight:500;cursor:pointer}
+          .filtre button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+          .filtre small{color:inherit;opacity:.65;margin-left:4px}
+          .ligsec{display:flex;align-items:center;gap:10px;margin:8px 0 10px}
+          .ligsec span{font-size:14px;color:var(--mute)}
+          .ligsec select{flex:1;min-width:0;min-height:44px;padding:0 38px 0 12px;border:1px solid var(--line);border-radius:8px;background-color:var(--panel);color:var(--ink);font:inherit;font-size:16px;font-weight:500;appearance:none;-webkit-appearance:none;background-image:linear-gradient(45deg,transparent 50%,var(--mute) 50%),linear-gradient(135deg,var(--mute) 50%,transparent 50%);background-position:calc(100% - 20px) 52%,calc(100% - 14px) 52%;background-size:6px 6px,6px 6px;background-repeat:no-repeat;cursor:pointer}
+          .durum{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:1px solid var(--line);border-radius:8px;overflow:hidden;margin:0 0 12px}
+          .durum button{min-height:40px;border:0;border-left:1px solid var(--line);background:var(--panel);font-size:14px;font-weight:500;cursor:pointer}
+          .durum button:first-child{border-left:0}
+          .durum button[aria-pressed=true]{background:var(--blue);color:light-dark(#fff,#0e1218)}
+          .durum small{opacity:.7;margin-left:3px}
+          </style>
+          <main class="wrap" id="icerik"><p class="mute">Yükleniyor…</p></main>
+          <style>
+          h3.blok{font-size:20px;margin:22px 0 8px;display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+          h3.blok small{font:500 13px Inter,system-ui,sans-serif;color:var(--mute);letter-spacing:0}
+          .tablo{border:1px solid var(--line);border-radius:10px;background:var(--panel);overflow-x:auto}
+          table{width:100%;border-collapse:collapse;font-size:14px}
+          th{font-size:12.5px;font-weight:500;color:var(--mute);text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+          td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+          tr:last-child td{border-bottom:0}
+          td.r,th.r{text-align:right}
+          td b{font-weight:600}
+          td .alt{display:block;font-size:13px;color:var(--mute)}
+          .panel{border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+          .mac{padding:12px 14px 10px;border-top:1px solid var(--line)}
+          .mac:first-child{border-top:0}
+          .mac-ust{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13.5px;color:var(--mute)}
+          .mac-ust b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}
+          .guven{font-size:12.5px;font-weight:500;padding:1px 8px;border-radius:6px;border:1px solid var(--line);white-space:nowrap}
+          .guven.y{border-color:var(--ok);color:var(--ok)}
+          .guven.o{border-color:var(--blue);color:var(--blue)}
+          .mac-orta{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 14px;align-items:center;margin:6px 0 8px}
+          .takim{font-size:17px;font-weight:600;line-height:1.3;overflow-wrap:anywhere}
+          .cagri{text-align:right}
+          .skor{display:block;font-size:34px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums}
+          .skor-alt{display:block;font-size:13px;color:var(--mute);margin-top:3px;white-space:nowrap}
+          .ms{display:inline-block;background:var(--blue);color:#fff;font-weight:600;font-size:13px;padding:2px 8px;border-radius:6px;white-space:nowrap}
+          .satir{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:2px 10px;align-items:baseline;padding:7px 0;border-top:1px solid var(--line);font-size:14.5px}
+          .satir>span:first-child{color:var(--mute);font-size:13.5px;min-width:96px}
+          .satir b{font-weight:600}
+          .satir .sag{text-align:right;white-space:nowrap}
+          .satir .sag small{display:block;font-size:12.5px;color:var(--mute)}
+          .sonuc{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:8px 0 2px;border-top:1px solid var(--line);font-size:14px}
+          .sonuc>b{font-family:"Inter Tight",Inter,sans-serif;font-size:17px}
+          .isaret{font-size:13px;font-weight:600;padding:1px 7px;border-radius:6px;background:var(--soft)}
+          .isaret.su{font-weight:500;color:var(--mute)}
+          .canli-cip{font-size:12px;font-weight:600;padding:1px 7px;border-radius:6px;background:var(--blue);color:light-dark(#fff,#0e1218);white-space:nowrap}
+          .notu{font-size:13px;color:var(--mute);margin:0 0 6px}
+          details.ay{margin-top:6px}
+          details.ay>summary{cursor:pointer;font-size:14px;color:var(--blue);font-weight:500;min-height:36px;display:flex;align-items:center;list-style:none}
+          details.ay>summary::-webkit-details-marker{display:none}
+          details.ay>summary::after{content:"";width:7px;height:7px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg);margin-left:8px}
+          details.ay[open]>summary::after{transform:rotate(45deg)}
+          .ay-g{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:4px 22px;margin:2px 0 6px}
+          .ay-b{padding:10px 0 6px;border-top:1px solid var(--line)}
+          .ay-b h5{margin:0 0 8px;font-size:12px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--mute)}
+          .cb{display:grid;grid-template-columns:minmax(58px,auto) 1fr minmax(44px,auto);align-items:center;gap:10px;font-size:14px;padding:3px 0}
+          .cb .iz{height:8px;border-radius:4px;background:var(--soft);overflow:hidden}
+          .cb .iz i{display:block;height:100%;border-radius:4px;background:color-mix(in srgb,var(--blue) 45%,transparent)}
+          .cb>.num{text-align:right}
+          .cb.v>span:first-child{font-weight:700}.cb.v .iz i{background:var(--blue)}
+          .cb.ok .iz i{background:var(--ok)}.cb.ok>span:first-child{color:var(--ok)}
+          .ms3{display:flex;gap:2px;height:30px;border-radius:7px;overflow:hidden;font-size:12.5px;margin:2px 0 8px}
+          .ms3 span{display:flex;align-items:center;justify-content:center;gap:4px;min-width:0;white-space:nowrap;background:var(--soft);color:var(--mute)}
+          .ms3 span.sec{background:var(--blue);color:#fff}.ms3 span.sec b{color:#fff}
+          .ay-not{margin:2px 0 8px;font-size:14px}.ay-chip{font-size:13.5px;margin:4px 0 6px;color:var(--ink)}
+          .etk.risk{color:light-dark(#9a5b00,#f2b44c);margin:0 4px 0 0}
+          table.pz{width:100%;font-size:14px}.etk{font-size:11px;padding:1px 6px;border-radius:9px;background:var(--soft);color:var(--blue);font-weight:600;margin-left:4px}
+          dl.ay-l{display:grid;grid-template-columns:minmax(0,max-content) minmax(0,1fr);gap:6px 14px;font-size:14px;margin:4px 0 8px}
+          dl.ay-l dt{color:var(--mute)}
+          dl.ay-l dd{margin:0}
+          .nw{white-space:nowrap}
+          .kupon{border:2px solid var(--blue);border-radius:10px;background:var(--panel);overflow-x:auto}
+          .kupon-alt{display:flex;flex-wrap:wrap;gap:6px 16px;align-items:center;padding:10px;border-top:1px solid var(--line);font-size:14px;background:var(--soft)}
+          .gecmis{margin:6px 0 8px;font-size:14px}
+          .gecmis h4{margin:0 0 4px;font-size:15px;font-weight:600}
+          .gecmis p{margin:0 0 6px}
+          @media (max-width:380px){.nw{white-space:normal}dl.ay-l{grid-template-columns:minmax(0,1fr)}dl.ay-l dd{margin-bottom:4px}}
+          .gecmis-tablo th,.gecmis-tablo td{padding:8px 6px}
+          .gecmis-bar{display:inline-block;height:6px;border-radius:3px;background:var(--ok);vertical-align:middle;margin-right:6px}
+          .fik td:first-child{width:1%;white-space:nowrap}
+          footer{border-top:1px solid var(--line);margin-top:8px;padding-top:6px;padding-bottom:40px;font-size:14px;color:var(--mute)}
+          footer details>summary{cursor:pointer;min-height:44px;display:flex;align-items:center;font-weight:600;color:var(--ink)}
+          footer p{margin:8px 0;max-width:70ch}
+          footer b{color:var(--ink);font-weight:600}
+          @media (min-width:760px){
+           .mac{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 24px}
+           .mac>.mac-ust,.mac>.mac-orta,.mac>.notu{grid-column:1}
+           .mac>.ek{grid-column:2;grid-row:1/span 5}
+           .mac>details{grid-column:1;align-self:end}
+          }
+          </style>
+          <footer class="wrap">
+           <details><summary>Nasıl hesaplanıyor?</summary>
+            <p><b>Skor:</b> bahis oranlarından kâr payı çıkarılır, iki takımın beklenen golü bulunur, bütün skorların olasılığı hesaplanır; tahmin skoru bunların içindeki en olası skordur (çoğu maçta 1-1, 1-0 gibi). <b>MS</b> ayrı hesaplanır, maç sonucunun en olası tarafıdır ve Ayrıntılar'da gösterilir; skorla farklı tarafı gösterebilir (ör. skor 1-1, MS 1). 2024–26 testinde tahmin skoru %13,4, MS tahmini %51,5, ilk 3 skor %34 tuttu.</p>
+            <p><b>MS için formül araştırması:</b> 2024–26'nın 11.106 maçında farklı yollar denendi. Oranların söylediği taraf %51,5 tuttu. Oransız istatistik (Elo puanı, son 6 maçın puanı, golleri ve isabetli şutları, iç saha/deplasman formu, dinlenme) %50,5'te kaldı. Oranlarla bu istatistiklerin birleşimi, karar ağaçları, beraberlik kuralı, lige özgü düzeltme, birebir aynı oranlı maçların geçmişi ve takımın son maçlarda oranlara göre fazla/eksik puan alması oranları geçemedi: oranlar bu bilgileri zaten içeriyor. Tek kazanç maça yakın oran: başlama anındaki oranlarla MS isabeti 0,4 puan arttı.</p>
+            <p><b>Tercih:</b> MS, çifte şans, alt/üst, KG, toplam gol ve İY alt/üst pazarlarından; tahmin skorumuzla (dolayısıyla MS tahminiyle) ve birebir aynı oranlı maçların en sık skoruyla (en az 10 maç varsa) çelişmeyen, tahmini iddaa oranı 1.40 ve üstü, olasılığı en az %58 olan en olası pazar. 2024–26 testinde maçların %45'inde tercih çıktı, %60'ı tuttu.</p>
+            <p><b>iddaa oranı:</b> tercih, kupon ve en olası pazar için aynı yolla tahmin edilir. Yayımlanmış iddaa oranlarından ölçülen kesinti orana göre artar: yaklaşık 1.2 oranda %8, 1.6'da %11, 2.0'de %13, 3.0'te %18; alt/üst, KG ve İY pazarlarında en az %15. Çifte şansın kesintisi ölçülmedi, MS ile aynı varsayıldı. iddaa'daki gerçek oran 1.40'ın altındaysa o tercihi geç.</p>
+            <p><b>Beklenen golü aynı geçmiş maçlar:</b> maçın beklenen golü (ev ve deplasman, sayfadaki gibi bir ondalık) son 10 sezonda 22 ligde birebir aynı olan maçlar; onların beklenen golü de aynı yolla, Bet365 oranlarından hesaplanır. Ayrıntılar'da bu maçların oranları (ortanca ve %80 aralığı), her pazarın tutma yüzdesi ve adil oranı, en sık skorlar ve son 15 maç, bu maçın oranıyla yan yana durur. Beklenen gol oranlardan geldiği için benzer maçların oranları da birbirine yakındır; bu maçın Bet365 oranı aralığın dışındaysa "yüksek" ya da "düşük" yazar. Bunların içinde Bet365 1X2 oranı da bu maçla birebir aynı olanlar (iki listenin ortak kümesi) ayrıca özetlenir ve listede en üstte durur; 2.5 Üst oranı da aynıysa en önde. Tahmin hesabını değiştirmez.</p>
+            <p><b>Aynı oranlı geçmiş maçlar:</b> maçın Bet365 1X2 oranları (football-data fikstürü, maç öncesi) ile 2017'den bu yana 22 ligde Bet365 1X2 oranları birebir aynı olan maçlar. 2.5 Üst oranı da aynı olanlar listede önce gelir. Yaklaşık oranlı maç alınmaz. KG oranı geçmiş veride olmadığı için eşleştirmede kullanılamaz. Bet365 oranı bulunamayan maçta bu bölüm boş kalır.</p>
+            <p><b>Günün kuponları:</b> 2'lik (toplam oran en az 2.00) ve 3'lük (en az 3.00). Her seçimin tahmini iddaa oranı 1.50–2.60; İY pazarları kupona girmez, çünkü İY sonucu günler sonra gelir. Başlamamış 2–3 farklı maçtan, koşulu sağlayan birleşimler içinden tutma olasılığı (olasılıkların çarpımı) en yüksek olan seçilir. İlk maçı başlayınca kilitlenir. 2024–26 testinde 2'lik kuponların %34,9'u (ortalama oran 2.36), 3'lük kuponların %24,1'i (ortalama oran 3.23) tuttu. Kesinti yüzünden her seviyede uzun vadede zarar çıktı.</p>
+            <p><b>En güçlü skor:</b> bizim 3 skorumuzdan MS tahminiyle uyumlu olanlar birebir aynı oranlı maçların sıklığıyla birleştirilir. Birebir maç genelde az olduğundan bu skor testte maçların %99'unda tahmin skoruyla aynı çıktı; kartta yalnızca farklıysa yazar.</p>
+            <p><b>Güven:</b> tahmin skorunun olasılığına göre; arşivde en olası %20 Yüksek, sonraki %30 Orta, kalan yarı Düşük. Testte MS tahmini Yüksek güvende %56, Ortada %53, Düşükte %49 tuttu.</p>
+            <p><b>Oranlar ve zamanlama:</b> lig maçlarının oranı football-data'nın ücretsiz yayımladığı Bet365 oranlarıdır; hafta sonu maçları için Cuma, hafta içi maçları için Salı öğleden sonra toplanır. UEFA kupalarında ESPN'in gösterdiği oran (ücretsiz, tek şirket), o da yoksa The Odds API kullanılır. Maça yakın oranlar daha isabetli: testte başlama anındaki oranlarla MS isabeti 0,4, tercih isabeti 1,5 puan yükseldi. Maçlardan 1–2 saat önce Run workflow'da "yakın maçlar (3 saat)" seçersen sadece o maçların oranı The Odds API'den tazelenir, az kredi harcar.</p>
+            <p><b>Canlı skor ve sonuçlar:</b> sayfa açıkken oynanan maçların skoru ESPN'den dakikada bir okunur (ücretsiz, anahtarsız); kartta "Canlı" ve dakika, tercihte "şu an ✓/✗" yazar. Kesin sonuç ve İY skoru iş akışıyla 15 dakikada bir, The Odds API kredisi harcanmadan kayda işlenir: önce ESPN ve football-data; ikisinde de yoksa, elle veri çekerken The Odds API. İY skoru ESPN'de devre arasından ya da gol dakikalarından bulunur; gol ayrıntısı eksikse football-data tamamlar.</p>
+            <p><b>Geç tahmin:</b> veri çekmeden önce başlamış bugünkü maçlar football-data'nın maç öncesi oranlarıyla sonradan eklenir ve kartında yazar.</p>
+            <p><b>Ligler ve kredi:</b> 8 ülkenin 1. ligi, İngiltere, İspanya, Almanya, İtalya, Fransa'nın 2. ligi ve 3 UEFA kupası. Lig maçlarının oranı ücretsiz; The Odds API yalnız ücretsiz kaynakta oranı olmayan ligde ya da tazelemede kullanılır (lig başına oran 2, sonuç 2 kredi).</p>
+            <p>Bunlar en olası sonuçlardır, kâr garantisi değildir: iddaa'nın kesintisi yüzünden testte her oran seviyesinde uzun vadede zarar çıktı. Kombine kupon her maçın kesintisini çarpar.</p>
+           </details>
+          </footer>
+          <script>
+          {
+          const $=id=>document.getElementById(id);
+          const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+          const pc=x=>x==null||isNaN(x)?'–':'%'+Math.round(x*100);
+          const pc1=x=>x==null||isNaN(x)?'–':'%'+(x*100).toFixed(1).replace('.',',');
+          const yz=(a,b)=>b?'%'+Math.round(a/b*100):'';
+          const nw=a=>a.filter(Boolean).map(x=>`<span class="nw">${x}</span>`).join(', ');
+          const TZ='Europe/Istanbul';
+          const fGun=new Intl.DateTimeFormat('tr-TR',{timeZone:'UTC',weekday:'long',day:'numeric',month:'long'});
+          const fKisa=new Intl.DateTimeFormat('tr-TR',{timeZone:'UTC',day:'numeric',month:'short'});
+          const fHaftagun=new Intl.DateTimeFormat('tr-TR',{timeZone:'UTC',weekday:'long'});
+          const fSaat=new Intl.DateTimeFormat('tr-TR',{timeZone:TZ,hour:'2-digit',minute:'2-digit'});
+          const fZaman=new Intl.DateTimeFormat('tr-TR',{timeZone:TZ,day:'numeric',month:'long',hour:'2-digit',minute:'2-digit'});
+          const fParca=new Intl.DateTimeFormat('en-US',{timeZone:TZ,year:'numeric',month:'2-digit',day:'2-digit'});
+          const gunStr=d=>{const p={};for(const x of fParca.formatToParts(d))p[x.type]=x.value;return`${p.year}-${p.month}-${p.day}`};
+          const gunEkle=(D,n)=>{const[y,m,d]=D.split('-').map(Number);return new Date(Date.UTC(y,m-1,d+n)).toISOString().slice(0,10)};
+          const tarihUTC=D=>{const[y,m,d]=D.split('-').map(Number);return new Date(Date.UTC(y,m-1,d,12))};
+          const J=async u=>{try{const r=await fetch(u,{cache:'no-store'});return r.ok?await r.json():null}catch(e){return null}};
+          const LIG_YEDEK=['Şampiyonlar Ligi','Avrupa Ligi','Konferans Ligi','Süper Lig','Premier Lig','Championship','La Liga','La Liga 2','Bundesliga','2. Bundesliga','Serie A','Serie B','Ligue 1','Ligue 2','Eredivisie','Primeira Liga'];
+          const isr=(ad,v)=>v===true?`<span class="isaret ok">${ad} ✓</span>`:v===false?`<span class="isaret no">${ad} ✗</span>`:'';
+          const sonucMS=s=>{const[a,b]=s.split('-').map(Number);return a>b?'1':a===b?'X':'2'};
+          const msTah=m=>m.ms||(m.p?(k=>({tahmin:k,p:m.p[k]}))(['1','X','2'].reduce((a,b)=>m.p[b]>m.p[a]?b:a)):null);
+          const msTuttu=m=>m.ms_tuttu!=null?m.ms_tuttu:(m.sonuc&&msTah(m)?msTah(m).tahmin===sonucMS(m.sonuc):null);
+          let veri=null,idx=null,BUGUN='',SIMDI=new Date(),sayac=0,gunV=null,TEST=false,SAAT_SABIT=false;
+          /* Canlı skor: ESPN (ücretsiz, anahtarsız). Sayfa açıkken dakikada bir; kesin sonuç iş akışıyla 15 dakikada bir kayda girer. */
+          const ESPN_YEDEK={'Süper Lig':'tur.1','Premier Lig':'eng.1','Championship':'eng.2','La Liga':'esp.1','La Liga 2':'esp.2','Bundesliga':'ger.1','2. Bundesliga':'ger.2','Serie A':'ita.1','Serie B':'ita.2','Ligue 1':'fra.1','Ligue 2':'fra.2','Eredivisie':'ned.1','Primeira Liga':'por.1','Şampiyonlar Ligi':'uefa.champions','Avrupa Ligi':'uefa.europa','Konferans Ligi':'uefa.europa.conf'};
+          const CANLI=new Map();let canliZaman=null,canliHata=0,canliTimer=null;
+          const EKLER=new Set('fc cf sc ac as jk sk fk afc cd ud sd us ssc club calcio de bk if rc osc ogc sv vfb vfl tsg fsv bsc the and'.split(' '));
+          const adNorm=s=>String(s||'').replace(/ı/g,'i').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9 ]/g,' ').split(/\s+/).filter(t=>t&&!EKLER.has(t)&&!/^\d+$/.test(t)).join(' ');
+          function benzer(a,b){a=adNorm(a);b=adNorm(b);if(!a||!b)return 0;if(a.includes(b)||b.includes(a))return 1;
+           for(const[k,u]of[[a,b],[b,a]]){const w=u.split(' ');if(!k.includes(' ')&&k.length>=2&&k.length<=4&&w.length===k.length&&w.map(t=>t[0]).join('')===k)return 1}
+           /* Ratcliff-Obershelp oranı: sunucudaki difflib.SequenceMatcher ile aynı ölçü */
+           const es=(a1,a2,b1,b2)=>{let bi=0,bj=0,bk=0;for(let i=a1;i<a2;i++)for(let j=b1;j<b2;j++){let k=0;while(i+k<a2&&j+k<b2&&a[i+k]===b[j+k])k++;if(k>bk){bi=i;bj=j;bk=k}}
+            return bk?bk+es(a1,bi,b1,bj)+es(bi+bk,a2,bj+bk,b2):0};
+           return 2*es(0,a.length,0,b.length)/(a.length+b.length)}
+          function espnCoz(j){const out=[];
+           for(const e of j?.events||[]){try{
+            const c=e.competitions[0],st=e.status||c.status||{},tp=st.type||{},ev=c.competitors.find(x=>x.homeAway==='home'),dp=c.competitors.find(x=>x.homeAway==='away');
+            const h=+ev.score||0,a=+dp.score||0,eid=String(ev.team.id),did=String(dp.team.id),ad=String(tp.name||''),durum=String(tp.state||''),donem=+st.period||0;
+            const iptal=/POSTPONED|CANCEL|ABANDONED|SUSPENDED|FORFEIT|DELAYED/.test(ad),bitti=!!tp.completed&&durum==='post'&&!iptal;let iy=null;
+            if(ad==='STATUS_HALFTIME')iy=[h,a];
+            else if(!iptal&&(durum==='in'||durum==='post')&&donem>=2){const g=(c.details||[]).filter(d=>d.scoringPlay),dk=g.map(d=>{const x=/^\s*(\d+)/.exec(d.clock?.displayValue||'');return x?+x[1]:null}),kim=g.map(d=>String(d.team?.id));
+             if(!dk.includes(null)&&kim.filter(k=>k===eid).length===h&&kim.filter(k=>k===did).length===a&&kim.length===h+a)iy=[kim.filter((k,i)=>k===eid&&dk[i]<=45).length,kim.filter((k,i)=>k===did&&dk[i]<=45).length]}
+            let sk=[h,a],bt=bitti;const uz=!iptal&&(donem>2||/AET|PEN|EXTRA|SHOOTOUT/.test(ad));
+            if(uz){const g=(c.details||[]).filter(d=>d.scoringPlay&&!d.shootout),dk=g.map(d=>{const x=/^\s*(\d+)/.exec(d.clock?.displayValue||'');return x?+x[1]:null}),kim=g.map(d=>String(d.team?.id)),ls=t=>(t.linescores||[]).map(v=>+(v?.value)||0);
+             if(!dk.includes(null)&&kim.filter(k=>k===eid).length===h&&kim.filter(k=>k===did).length===a&&kim.length===h+a)sk=[kim.filter((k,i)=>k===eid&&dk[i]<=90).length,kim.filter((k,i)=>k===did&&dk[i]<=90).length];
+             else if(ls(ev).length>=2&&ls(dp).length>=2)sk=[ls(ev)[0]+ls(ev)[1],ls(dp)[0]+ls(dp)[1]];else bt=false}
+            const adlar=t=>[t.displayName,t.shortDisplayName,t.name].filter(Boolean);
+            out.push({ev:adlar(ev.team),dep:adlar(dp.team),baslama:e.date,durum,bitti:bt,iptal,skor:sk,iy,dakika:uz?'90+':String(st.displayClock||''),donem,devre:ad==='STATUS_HALFTIME',uzatma:uz})}catch(x){}}
+           return out}
+          function espnEsle(m,olaylar){let en=null,ep=0;
+           for(const o of olaylar){if(!o.baslama||Math.abs(new Date(o.baslama)-new Date(m.baslama))>3*36e5)continue;
+            const be=Math.max(...o.ev.map(n=>benzer(m.ev,n))),bd=Math.max(...o.dep.map(n=>benzer(m.dep,n)));
+            if((be+bd>=1.3||(Math.max(be,bd)>=.75&&Math.min(be,bd)>=.3))&&be+bd>ep){en=o;ep=be+bd}}
+           return en}
+          const pazarTut=(k,h,a,ih,ia)=>{if(k.startsWith('IY')){if(ih==null)return null;const it=ih+ia;return k==='IYU05'?it>0:k==='IYA15'?it<2:it>1}
+           const t=h+a;return({MS1:h>a,MSX:h===a,MS2:h<a,'1X':h>=a,X2:h<=a,'12':h!==a,U15:t>1,U25:t>2,A25:t<3,A35:t<4,U35:t>3,KGV:h>0&&a>0,KGY:h===0||a===0,T23:t>=2&&t<=3})[k]??null};
+          const skorAyir=s=>s?s.split('-').map(Number):null;
+          /* Kayıtta sonucu olmayan maça ESPN'den gelen canlı ya da biten skoru işler (sadece görünüm; kayıt iş akışında) */
+          function canliUygula(m){
+           const c=CANLI.get(m.id);if(!c||m.sonuc||c.durum==='pre')return m;
+           if(c.iptal)return{...m,canli:c};
+           const x={...m,canli:c};
+           if(!x.iy_sonuc&&c.iy)x.iy_sonuc=c.iy.join('-');
+           const[ih,ia]=skorAyir(x.iy_sonuc)||[null,null];
+           if(x.iy_sonuc&&x.iy&&x.iy_tuttu==null)x.iy_tuttu=x.iy.tahmin===x.iy_sonuc;
+           if(c.bitti){const[h,a]=c.skor;x.sonuc=`${h}-${a}`;x.sonuc_kaynak='espn-canli';x.tuttu=x.tahmin===x.sonuc;
+            if(x.tercih)x.tercih_tuttu=pazarTut(x.tercih.kod,h,a,ih,ia)}
+           else if(x.tercih?.kod.startsWith('IY')&&ih!=null)x.tercih_tuttu=pazarTut(x.tercih.kod,0,0,ih,ia);
+           return x}
+          /* Oynanan maçta seçim şu anki skorla tutuyor mu (İY pazarı sadece ilk yarıda) */
+          const suAn=(m,kod)=>{const c=m.canli;if(!c||c.durum!=='in'||c.iptal)return'';
+           const v=kod.startsWith('IY')?(c.donem===1&&!c.devre?pazarTut(kod,0,0,...c.skor):null):pazarTut(kod,...c.skor);
+           return v==null?'':`<span class="isaret su">şu an ${v?'✓':'✗'}</span>`};
+          const oku=k=>{try{return localStorage.getItem(k)||''}catch(e){return''}};
+          const yaz=(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}};
+          let LIG=oku('skor_lig'),DURUM=oku('skor_durum');
+          const ligNo=l=>{const i=(veri?.lig_sira||LIG_YEDEK).indexOf(l);return i<0?99:i};
+          const basladi=m=>new Date(m.baslama)<=SIMDI;
+          const onbellek=new Map();
+          const gunluk=D=>{if(!onbellek.has(D))onbellek.set(D,idx&&!idx.gunler.some(g=>g.tarih===D)?Promise.resolve(null):J(`gunluk/${D}.json`));return onbellek.get(D)};
+          async function gunVerisi(D){
+           const k=await gunluk(D),map=new Map();
+           for(const r of k?.maclar||[])map.set(r.id,r);
+           for(const m of veri.maclar||[])if(gunStr(new Date(m.baslama))===D)map.set(m.id,{...(map.get(m.id)||{}),...m});
+           const maclar=[...map.values()].sort((a,b)=>a.baslama<b.baslama?-1:a.baslama>b.baslama?1:0);
+           const fikstur=(veri.tahminsiz||veri.yarin||[]).filter(f=>gunStr(new Date(f.baslama))===D&&!map.has(f.id));
+           return{maclar,fikstur,kuponlar:k?.kuponlar||{}};
+          }
+          const cekLink=t=>veri.calistir_url?`<a href="${esc(veri.calistir_url)}" target="_blank" rel="noopener">${t}</a>`:t;
+
+          function rakamlar(ms){
+           const s=ms.filter(m=>m.sonuc),hucre=(ad,n,alt)=>`<div><dt>${ad}</dt><dd class="fig-n">${n}${alt?`<small>${alt}</small>`:''}</dd></div>`;
+           if(!s.length){
+            const t=ms.filter(m=>m.tercih).length,b=ms.filter(m=>!basladi(m)).length,y=ms.filter(m=>m.guven_etiket==='Yüksek').length;
+            return`<dl class="fig">${hucre('Maç',ms.length)}${hucre('Tercih',t)}${hucre('Başlamamış',b)}${hucre('Yüksek güven',y)}</dl>`;
+           }
+           const tr=ms.filter(m=>m.tercih_tuttu===true||m.tercih_tuttu===false),t=tr.filter(m=>m.tercih_tuttu).length;
+           const mm=s.filter(m=>msTuttu(m)!=null),mt=mm.filter(m=>msTuttu(m)).length,sk=s.filter(m=>m.tuttu).length;
+           const i3=s.filter(m=>(m.ilk5||[]).slice(0,3).some(x=>x.skor===m.sonuc)).length;
+           return`<dl class="fig">${hucre('Tercih',tr.length?`${t}/${tr.length}`:'–',yz(t,tr.length))}${hucre('MS',`${mt}/${mm.length}`,yz(mt,mm.length))}${hucre('Tahmin skoru',`${sk}/${s.length}`,yz(sk,s.length))}${hucre('İlk 3 skor',`${i3}/${s.length}`,yz(i3,s.length))}</dl>`;
+          }
+          function serit(ms){
+           const t=ms.filter(m=>m.tercih);if(!t.length)return'';
+           const tt=t.filter(m=>m.tercih_tuttu===true).length,ty=t.filter(m=>m.tercih_tuttu===false).length,b=t.length-tt-ty;
+           return`<div class="serit" aria-label="Tercih karnesi">${t.map(m=>`<button type="button" data-git="${esc(m.id)}" class="${m.tercih_tuttu===true?'t':m.tercih_tuttu===false?'y':''}" title="${esc(fSaat.format(new Date(m.baslama))+' '+m.ev+' – '+m.dep+': '+m.tercih.ad)}" aria-label="${esc(m.ev+' – '+m.dep)}"></button>`).join('')}</div>
+           <p class="serit-not">${tt+ty?`Her kare bir tercih: <span class="ok">${tt} tuttu</span>, <span class="no">${ty} tutmadı</span>${b?`, ${b} bekliyor`:''}.`:`Her kare bir tercih; sonuçlar geldikçe yeşil ya da kırmızı olur.`} Kareye dokununca maça gider.</p>`;
+          }
+          function tercihTablosu(ms){
+           const t=ms.filter(m=>m.tercih);if(!t.length)return'';
+           const lig=!aktifLig();
+           return`<h3 class="blok">Günün tercihleri <small>${t.length} maç</small></h3><div class="tablo"><table><thead><tr><th>Saat</th><th>Maç ve tercih</th><th class="r">Olasılık</th><th class="r">iddaa ≈</th></tr></thead><tbody>${t.map(m=>`<tr><td class="num">${esc(fSaat.format(new Date(m.baslama)))}</td><td><b>${esc(m.tercih.ad)}</b> ${isr('',m.tercih_tuttu)}<span class="alt">${esc(m.ev)} – ${esc(m.dep)}${lig?`, ${esc(m.lig)}`:''}</span></td><td class="r num">${pc(m.tercih.p)}</td><td class="r num">${(+m.tercih.oran).toFixed(2)}</td></tr>`).join('')}</tbody></table></div>`;
+          }
+          function durumYazi(m){
+           if(m.sonuc)return'';
+           const c=m.canli;
+           if(c&&c.iptal)return'<div class="sonuc mute">ESPN: maç ertelendi ya da yarıda kaldı</div>';
+           if(c&&c.durum==='in')return`<div class="sonuc"><span class="canli-cip">${c.devre?'Devre arası':'Canlı'}</span><b class="num">${c.skor.join('-')}</b>${c.devre?'':`<span class="mute num">${esc(c.dakika)}</span>`}${m.iy_sonuc&&!c.devre?`<span class="mute num">İY ${esc(m.iy_sonuc)}</span>`:''}</div>`;
+           const h=(SIMDI-new Date(m.baslama))/36e5;
+           if(h<0)return'';
+           return`<div class="sonuc mute">${h<2.25?'Maç oynanıyor':h<72?'Sonuç bekleniyor':'Sonuç yok, ertelenmiş olabilir'}</div>`;
+          }
+          function kart(m){
+           const ms=msTah(m),g=m.skor_gucu,t=m.tercih;
+           const tercih=t===undefined?'':t?`<div class="satir"><span>Tercih</span><span><b>${esc(t.ad)}</b> ${m.tercih_tuttu==null?suAn(m,t.kod):isr('',m.tercih_tuttu)}${m.sonuc&&m.tercih_tuttu==null&&t.kod.startsWith('IY')?' <span class="mute">İY sonucu bekleniyor</span>':''}</span><span class="sag num">${pc(t.p)}<small>iddaa ≈${(+t.oran).toFixed(2)}</small></span></div>`
+            :`<div class="satir"><span>Tercih</span><span class="mute">1.40 üstünde güvenilir pazar yok</span><span></span></div>`;
+           let guc='';
+           if(g&&g.gecmis1&&g.en_guclu!==m.tahmin){const x=g.skorlar.find(r=>r.skor===g.en_guclu)||g.skorlar[0],n=(m.oran_analizi||m.oran_ozet)?.toplam;
+            guc=`<div class="satir"><span>En güçlü skor</span><span><b class="num">${esc(g.en_guclu)}</b> ${isr('',m.guclu_tuttu)}<small class="mute"> aynı oranlı geçmişte ${x.sira?`${x.sira}. sırada`:'ilk 8 skorda yok'}${x.sayi!=null&&n?` (${n} maçta ${x.sayi})`:''}</small></span><span class="sag num">${pc1(g.guc)}</span></div>`}
+           const son=m.sonuc?`<div class="sonuc"><span class="mute">Sonuç</span><b class="num">${esc(m.sonuc)}</b>${m.iy_sonuc?`<span class="mute num">İY ${esc(m.iy_sonuc)}</span>`:''}${isr('Tahmin skoru',!!m.tuttu)}${m.sonuc_kaynak==='espn-canli'?'<span class="mute" style="font-size:13px">ESPN; kayda 15 dakika içinde girer</span>':''}</div>`:durumYazi(m);
+           const gv=m.guven_etiket;
+           return`<article class="mac" id="m-${esc(m.id)}">
+            <div class="mac-ust"><span><b>${esc(fSaat.format(new Date(m.baslama)))}</b></span>${gv?`<span class="guven ${gv==='Yüksek'?'y':gv==='Orta'?'o':''}">${esc(gv)} güven</span>`:''}</div>
+            <div class="mac-orta"><div><div class="takim">${esc(m.ev)}</div><div class="takim">${esc(m.dep)}</div></div>
+             <div class="cagri"><span class="skor" aria-label="Tahmin skoru">${esc(m.tahmin)}</span>${m.iy?`<span class="skor-alt">İY ${esc(m.iy.tahmin)}</span>`:''}</div></div>
+            ${m.gec_tahmin?'<p class="notu">Maç başladıktan sonra eklendi; football-data\'nın maç öncesi oranlarıyla.</p>':''}
+            <div class="ek">${son}${tercih}${guc}</div>
+            ${ayrinti(m)}</article>`;
+          }
+          function ayrinti(m){
+           const g=m.skor_gucu,a=m.oran_analizi||m.oran_ozet,iy=m.iy,o=m.oran||{},p=m.p||{};
+           const blok=(bas,ic)=>ic?`<section class="ay-b"><h5>${bas}</h5>${ic}</section>`:'';
+           const cubuk=(ad,v,cls='',ek='')=>v==null?'':`<div class="cb ${cls}"><span>${ad}</span><span class="iz"><i style="width:${Math.max(2,Math.min(100,v*100)).toFixed(1)}%"></i></span><span class="num">${pc(v)}${ek}</span></div>`;
+           const uc=(q,sec,ad='')=>q&&q['1']!=null?`<div class="ms3" role="img" aria-label="${ad}1 ${pc(q['1'])}, X ${pc(q.X)}, 2 ${pc(q['2'])}">${['1','X','2'].map(k=>`<span class="s${k==='X'?'x':k}${k===sec?' sec':''}" style="flex:${Math.max(q[k],.08)}"><b>${k}</b> ${pc(q[k])}</span>`).join('')}</div>`:'';
+           const sonucMs=m.sonuc?sonucMS(m.sonuc):null,ms=msTah(m);
+           // skorlar
+           const sk=(m.ilk5||[]).map(x=>{const r=g&&g.skorlar?g.skorlar.find(y=>y.skor===x.skor):null;
+             const cls=[x.skor===m.tahmin?'v':'',m.sonuc===x.skor?'ok':''].join(' ');
+             return cubuk(esc(x.skor),x.p,cls,`${r&&r.sira?`<small class="mute"> geçmiş ${r.sira}.</small>`:''}${m.sonuc===x.skor?' ✓':''}`)}).join('');
+           const skNot=m.sonuc&&!(m.ilk5||[]).some(x=>x.skor===m.sonuc)?`<p class="mute ay-not">Gerçek skor ${esc(m.sonuc)} ilk 5'te yoktu.</p>`:'';
+           // maç sonucu
+           const tYon=m.tahmin&&/^\d+-\d+$/.test(m.tahmin)?sonucMS(m.tahmin):null,fark=ms&&tYon&&tYon!==ms.tahmin;
+           const msB=uc(p,ms&&ms.tahmin,'MS: ')+(ms?`<p class="ay-not">MS tahmini <b>${esc(ms.tahmin)}</b> <span class="mute">(${pc(ms.p)})</span>${fark?` <span class="mute">· tahmin skoru ${esc(m.tahmin)} tek başına en olası skor; taraf olarak ${esc(ms.tahmin)} daha olası</span>`:''}</p>`:'')
+             +(p['1']!=null?`<div class="ay-chip">${nw([`1X ${pc(p['1']+p.X)}`,`X2 ${pc(p.X+p['2'])}`,`12 ${pc(p['1']+p['2'])}`])}</div>`:'')
+             +(sonucMs?`<p class="ay-not">Sonuç: MS ${sonucMs} ${isr('',msTuttu(m))}</p>`:'');
+           // gol
+           const au=m.alt_ust?Object.fromEntries(m.alt_ust.map(x=>[x.cizgi,x])):null,bg=m.beklenen_gol;
+           const golB=au?`${bg?`<p class="ay-not">Beklenen gol <b class="num">${(+bg[0]).toFixed(1).replace('.',',')} – ${(+bg[1]).toFixed(1).replace('.',',')}</b> <span class="mute">(toplam ${(+bg[0]+ +bg[1]).toFixed(1).replace('.',',')})</span></p>`:''}`
+             +cubuk('1.5 Üst',au[1.5].ust)+cubuk('2.5 Üst',au[2.5].ust)+cubuk('2.5 Alt',au[2.5].alt)+cubuk('3.5 Alt',au[3.5].alt)+cubuk('KG Var',m.kg_var):'';
+           // ilk yarı
+           const iyB=iy?`<p class="ay-not">İY tahmini <b class="num">${esc(iy.tahmin)}</b>${m.iy_sonuc?` · sonuç <b class="num">${esc(m.iy_sonuc)}</b> ${isr('',m.iy_tuttu)}`:''}</p>`
+             +(iy.ilk3||[]).map(x=>cubuk(esc(x.skor),x.p,[x.skor===iy.tahmin?'v':'',m.iy_sonuc===x.skor?'ok':''].join(' '))).join('')
+             +uc(iy.p,null,'İY: ')+cubuk('İY 0.5 Üst',iy.u05)+cubuk('İY 1.5 Alt',iy.a15)
+             +(iy.iyms&&iy.iyms.length?`<div class="ay-chip"><span class="mute">İY/MS:</span> ${nw(iy.iyms.map(x=>`${esc(x.k)} ${pc(x.p)}`))}</div>`:''):'';
+           // pazarlar
+           const pz=[...(m.tercih?[{...m.tercih,etk:'Tercih'}]:[]),...(m.alternatif||[]),...(m.banko&&!(m.tercih&&m.tercih.kod===m.banko.kod)?[{...m.banko,etk:'En olası'}]:[])];
+           const pzB=pz.length?`<div class="tablo"><table class="pz"><thead><tr><th>Pazar</th><th class="r">Olasılık</th><th class="r">iddaa ≈</th><th class="r">Adil</th></tr></thead><tbody>${pz.map(x=>`<tr><td>${esc(x.ad)}${x.etk?` <span class="etk">${x.etk}</span>`:''}</td><td class="r num">${pc(x.p)}</td><td class="r num">${x.oran!=null?(+x.oran).toFixed(2):'–'}</td><td class="r num mute">${x.p?(1/x.p).toFixed(2):'–'}</td></tr>`).join('')}</tbody></table></div>`:'';
+           // oranlar
+           const or=o['1']?`<div class="ay-chip">${nw([`1X2 <b class="num">${(+o['1']).toFixed(2)} / ${(+o.X).toFixed(2)} / ${(+o['2']).toFixed(2)}</b>`,o.ust&&`2.5 Alt/Üst <b class="num">${(+o.alt).toFixed(2)} / ${(+o.ust).toFixed(2)}</b>`])}</div>`:'';
+           const okay=m.oran_kaynak?`<p class="mute ay-not">Oran kaynağı: ${esc(m.oran_kaynak)}${/football-data/.test(m.oran_kaynak)?' (maçtan 1–3 gün önce toplanır)':''}</p>`:'';
+           const kay=m.sonuc_kaynak?`<p class="mute ay-not">Sonuç kaynağı: ${({'football-data':'football-data','espn':'ESPN','thesportsdb':'TheSportsDB','espn-canli':'ESPN (canlı, henüz kayıtta değil)'})[m.sonuc_kaynak]||'The Odds API'}</p>`:'';
+           return`<details class="ay"><summary>Ayrıntılar</summary><div class="ay-g">
+            ${blok('Skor olasılıkları',sk+skNot)}${blok('Maç sonucu',msB)}${blok('Gol',golB)}${blok('İlk yarı',iyB)}${blok('Pazarlar',pzB)}${blok('Oranlar',or+okay+kay)}
+            </div>${bgBlok(m)}${gecmisBlok(a)}</details>`;
+          }
+          function bgBlok(m){
+           const g=m.bg_gecmis||veri?.bg?.[m.id]||m.bg_ozet;if(!g||!g.anahtar)return'';
+           const v1=x=>(+x).toFixed(1).replace('.',','),o2=x=>x!=null?(+x).toFixed(2):'–';
+           let h=`<div class="gecmis"><h4>Beklenen golü aynı geçmiş maçlar</h4>`;
+           if(!g.toplam)return h+`<p class="mute">${esc(g.neden||'Arşivde beklenen golü birebir aynı maç yok.')} Beklenen gol ${v1(g.anahtar[0])} – ${v1(g.anahtar[1])}.</p></div>`;
+           const b365=/^Bet365/.test(m.oran_kaynak||'');
+           h+=`<p>Beklenen golü <b class="num">${v1(g.anahtar[0])} – ${v1(g.anahtar[1])}</b> olan <b>${g.toplam} maç</b> <span class="mute">(${g.lig} lig, son 10 sezon)</span>.${g.toplam<30?' <span class="mute">Maç az; yüzdeler kaba.</span>':''}</p>`;
+           const ok_=g.ortak,ay=s=>esc(String(s).split('/').join(' / '));
+           if(ok_&&ok_.toplam)h+=`<p class="ortak-not">Bunların <b>${ok_.toplam}</b> tanesinde Bet365 1X2 oranı da bu maçla birebir aynı (<span class="num">${ay(ok_.anahtar)}</span>)${ok_.tam?`; <b>${ok_.tam}</b> tanesinde 2.5 Üst oranı (${(+ok_.ust).toFixed(2)}) da aynı`:''}. Bu maçlarda: 1 ${pc(ok_['1'])} · X ${pc(ok_.X)} · 2 ${pc(ok_['2'])} · 2.5 Üst ${pc(ok_.ust_tuttu)} · KG ${pc(ok_.kg)}${ok_.frekans?.length?`; en sık skorlar ${nw(ok_.frekans.map(([x,n])=>`${esc(x)} (${n})`))}`:''}.${ok_.toplam<10?' <span class="mute">Maç az, yüzdeler kaba.</span>':''}</p>`;
+           else if(ok_)h+=`<p class="mute">Bunların hiçbirinde Bet365 1X2 oranı bu maçla (${ay(ok_.anahtar)}) birebir aynı değil.</p>`;
+           else h+=`<p class="mute">Bu maçın Bet365 oranı olmadığı için oranı da aynı olanlar ayrılamadı.</p>`;
+           h+=`<div class="tablo"><table class="pz"><thead><tr><th>Pazar</th><th class="r">Bu maç</th><th class="r">Geçmiş oran</th><th class="r">Tuttu</th><th class="r">Adil</th></tr></thead><tbody>${(g.satir||[]).map(r=>{
+             const fark=b365&&r.bu!=null&&r.ust_s!=null?(r.bu>r.ust_s?'<span class="isaret ok">yüksek</span>':r.bu<r.alt_s?'<span class="isaret no">düşük</span>':''):'';
+             return`<tr><td>${esc(r.ad)}</td><td class="r num">${o2(r.bu)}${fark?`<span class="alt">${fark}</span>`:''}</td><td class="r num">${r.ortanca!=null?`${o2(r.ortanca)}<span class="alt">${o2(r.alt_s)}–${o2(r.ust_s)}</span>`:'–'}</td><td class="r num">${pc(r.tuttu)}</td><td class="r num mute">${r.tuttu>0?(1/r.tuttu).toFixed(2):'–'}</td></tr>`}).join('')}</tbody></table></div>`;
+           h+=`<p class="mute">Geçmiş oran: o maçların Bet365 oranı (yoksa piyasa ortalaması); üstte ortanca, altta maçların %80'inin aralığı. Tuttu: o maçlarda pazarın tutma yüzdesi. Adil: bu yüzdenin karşılığı olan oran.${b365?' Bu maçın oranı aralığın üstündeyse "yüksek", altındaysa "düşük" yazar.':''}</p>`;
+           if(g.frekans?.length)h+=`<p class="mute">En sık skorlar: ${nw(g.frekans.map(([x,n])=>`${esc(x)} (${n})`))}</p>`;
+           const ms=g.maclar||[];
+           const no=ms.filter(r=>r.ortak).length,ilkDiger=ms.findIndex(r=>!r.ortak);
+           if(ms.length&&no)h+=`<p class="mute">Önce oranı da aynı ${no} maç, sonra diğer son maçlar.</p>`;
+           if(ms.length)h+=`<div class="tablo"><table><thead><tr><th>${no?'Maç':`Son ${ms.length} maç`}</th><th class="r">1 / X / 2</th><th class="r">MS</th></tr></thead><tbody>${ms.map((r,i)=>`${no&&i===ilkDiger?`<tr><td colspan="3" class="mute">Diğer son maçlar</td></tr>`:''}<tr${r.ortak?' class="ortak"':''}><td>${esc(r.ev)} – ${esc(r.dep)}<span class="alt">${esc(r.tarih)}, ${esc(r.lig)}${r.ortak?` · <b class="ok">${r.tam?'aynı oran, 2.5 de':'aynı oran'}</b>`:''}</span></td><td class="r num">${r.oran.map(o2).join(' / ')}</td><td class="r num"><b>${esc(r.ms)}</b>${r.iy?`<span class="alt">İY ${esc(r.iy)}</span>`:''}</td></tr>`).join('')}</tbody></table></div>`;
+           return h+'</div>';
+          }
+          function gecmisBlok(a){
+           if(!a)return'';
+           let h='<div class="gecmis"><h4>Aynı oranlı geçmiş maçlar</h4>';
+           if(!a.anahtar&&!a.neden){
+            return a.toplam?h+`<p class="mute">Eski kayıt: yaklaşık oranlı ${a.toplam} maç, en sık skorlar ${esc(a.frekans.map(([x,n])=>`${x} (${n})`).join(', '))}.</p></div>`:'';
+           }
+           if(!a.toplam)return h+`<p class="mute">${esc(a.neden||'Birebir aynı oranlı geçmiş maç yok.')}${a.anahtar?` Bet365: ${esc(a.anahtar.split('/').join(' / '))}.`:''}</p></div>`;
+           h+=`<p>Bet365 1X2 oranı <b class="num">${esc(a.anahtar.split('/').join(' / '))}</b> ile birebir aynı <b>${a.toplam} maç</b>${a.ust?`; 2.5 Üst oranı ${(+a.ust).toFixed(2)} da aynı olan <b>${a.tam}</b>`:''}.</p>`;
+           h+=`<p class="mute">En sık skorlar: ${nw(a.frekans.map(([x,n])=>`${esc(x)} (${n})`))}</p>`;
+           const ms=a.maclar||[];
+           if(ms.length)h+=`<div class="tablo"><table><thead><tr><th>Maç</th><th class="r">İY</th><th class="r">MS</th><th class="r">2.5 Üst</th></tr></thead><tbody>${ms.map(r=>`<tr><td>${esc(r.ev)} – ${esc(r.dep)}<span class="alt">${esc(r.tarih)}, ${esc(r.lig)}</span></td><td class="r num">${esc(r.iy)}</td><td class="r num"><b>${esc(r.ms)}</b></td><td class="r num">${r.ust!=null?(+r.ust).toFixed(2):'–'}${r.tam?' <span class="isaret ok">aynı</span>':''}</td></tr>`).join('')}</tbody></table></div>${a.toplam>ms.length?`<p class="mute" style="font-size:13px">İlk ${ms.length} maç gösteriliyor.</p>`:''}`;
+           return h+'</div>';
+          }
+          function kuponHtml(){
+           const{kuponlar,D,maclar}=gunV,mm=new Map(maclar.map(m=>[m.id,m]));
+           const ks=[['2',"2'lik kupon"],['3',"3'lük kupon"]].filter(([a])=>kuponlar[a]);
+           if(!ks.length)return D===BUGUN&&maclar.filter(m=>!basladi(m)).length>=2?`<h3 class="blok">Günün kuponları</h3><p class="mute" style="margin-top:0">Bugün 1.50 ve üstü oranlı seçimlerle kupon kurulamadı.</p>`:'';
+           return ks.map(([a,ad])=>{const k=kuponlar[a];
+            const tt=k.secimler.map(x=>{if(x.tuttu!=null)return x.tuttu;const m=mm.get(x.id);if(!m)return null;const s=skorAyir(m.sonuc),i=skorAyir(m.iy_sonuc);
+             return x.kod.startsWith('IY')?(i?pazarTut(x.kod,0,0,...i):null):(s?pazarTut(x.kod,...s,...(i||[null,null])):null)});
+            const kt=k.tuttu!=null?k.tuttu:tt.includes(false)?false:tt.every(v=>v===true)?true:null;
+            const durum=kt===true?'<span class="isaret ok">Kupon tuttu ✓</span>':kt===false?'<span class="isaret no">Kupon tutmadı ✗</span>':'<span class="isaret">Sonuç bekleniyor</span>';
+            return`<h3 class="blok">${ad} <small>her seçim 1.50–2.60, İY hariç</small></h3><div class="kupon"><table><tbody>${k.secimler.map((x,j)=>{const m=mm.get(x.id)||{};return`<tr><td class="num">${m.baslama?esc(fSaat.format(new Date(m.baslama))):''}</td><td><b>${esc(x.ad)}</b> ${tt[j]==null&&m.canli?suAn(m,x.kod):isr('',tt[j])}<span class="alt">${esc(m.ev||'')} – ${esc(m.dep||'')}${m.lig?`, ${esc(m.lig)}`:''}</span></td><td class="r num">${pc1(x.p)}</td><td class="r num">≈${(+x.oran).toFixed(2)}</td></tr>`}).join('')}</tbody></table>
+           <div class="kupon-alt"><span>Tutma olasılığı <b class="num">${pc1(k.p)}</b></span><span>Tahmini toplam oran <b class="num">≈${(+k.oran).toFixed(2)}</b></span>${durum}</div></div>`}).join('');
+          }
+          function ligPanelleri(ms){
+           const gr=new Map();for(const m of ms)(gr.get(m.lig)||gr.set(m.lig,[]).get(m.lig)).push(m);
+           return[...gr.entries()].sort((a,b)=>ligNo(a[0])-ligNo(b[0])).map(([l,v])=>`<h3 class="blok">${esc(l)} <small>${v.length} maç</small></h3><div class="panel">${v.map(kart).join('')}</div>`).join('');
+          }
+          function aktifLig(){if(!gunV)return'';const{maclar,fikstur}=gunV;return LIG&&[...maclar,...fikstur].some(m=>m.lig===LIG)?LIG:''}
+          function filtreler(maclar,fikstur){
+           const say=new Map();for(const m of[...maclar,...fikstur])say.set(m.lig,(say.get(m.lig)||0)+1);
+           if(say.size<2)return'';
+           const a=aktifLig(),ls=[...say.keys()].sort((x,y)=>ligNo(x)-ligNo(y));
+           return`<label class="ligsec"><span>Lig</span><select id="ligSec"><option value=""${a?'':' selected'}>Tüm ligler (${maclar.length+fikstur.length} maç)</option>${ls.map(l=>`<option value="${esc(l)}"${l===a?' selected':''}>${esc(l)} (${say.get(l)} maç)</option>`).join('')}</select></label>`;
+          }
+          function gunIcerik(){
+           const{D,tur}=gunV,a=aktifLig(),f=m=>!a||m.lig===a,ms=gunV.maclar.filter(f);
+           const bs=ms.filter(basladi).length,karisik=bs>0&&bs<ms.length,d=karisik?DURUM:'';
+           const maclar=ms.filter(m=>!d||(d==='oynanmamis')!==basladi(m)),fikstur=d==='oynanan'?[]:gunV.fikstur.filter(f);
+           const db=(k,ad,n)=>`<button type="button" data-durum="${k}" aria-pressed="${d===k}">${ad}<small>${n}</small></button>`;
+           let h=karisik?`<div class="durum" role="group" aria-label="Maç durumu">${db('','Tümü',ms.length)}${db('oynanmamis','Oynanmamış',ms.length-bs)}${db('oynanan','Oynanan',bs)}</div>`:'';
+           h+=rakamlar(maclar)+serit(maclar)+tercihTablosu(maclar)+ligPanelleri(maclar);
+           if(fikstur.length)h+=`<h3 class="blok">Tahmini olmayan maçlar <small>${fikstur.length} maç</small></h3><div class="bant">Oranları henüz çekilmedi. ${D>BUGUN?`Maç günü ${cekLink('yeni veri çek')}; şimdi istersen Run workflow'da "bugün ve yarın" seç.`:cekLink('Yeni veri çek')}</div><div class="tablo fik"><table><tbody>${fikstur.map(x=>`<tr><td class="num">${esc(fSaat.format(new Date(x.baslama)))}</td><td>${esc(x.ev)} – ${esc(x.dep)}<span class="alt">${esc(x.lig)}</span></td></tr>`).join('')}</tbody></table></div>`;
+           if(!maclar.length&&!fikstur.length)h+=`<p class="mute">${tur==='yarin'?'Yarın için kayıtlı maç yok.':'Bu gün için kayıtlı maç yok.'}</p>`;
+           return h;
+          }
+          async function gunCiz(D,tur,tok){
+           const v=await gunVerisi(D),fikstur=v.fikstur,kuponlar=v.kuponlar,maclar=v.maclar.map(canliUygula);
+           if(tok!==sayac)return;
+           const tarih=tarihUTC(D);
+           let h=(tur==='gun'?'<a class="geri" href="#gecmis">Geçmişe dön</a>':'')+`<h2>${esc(fGun.format(tarih))}</h2>`;
+           const s=maclar.filter(m=>m.sonuc).length;
+           const oy=maclar.filter(m=>!m.sonuc&&m.canli?.durum==='in').length;
+           h+=`<p class="alt-baslik">${maclar.length} maç${s?`, ${s} sonuçlandı`:''}${oy?`, ${oy} oynanıyor`:''}${canliZaman&&maclar.some(m=>m.canli)?`. Canlı skor ESPN'den, son kontrol ${esc(fSaat.format(canliZaman))}`:''}</p>`;
+           if(tur==='bugun'&&veri.bugun<BUGUN)h+=`<div class="bant">Bugün için henüz veri çekilmedi (son veri ${esc(fZaman.format(new Date(veri.guncelleme)))}). ${cekLink('Yeni veri çek')}.</div>`;
+           if(tur==='bugun'&&veri.bugun===BUGUN&&veri.kredi_yetmedi?.length)h+=`<div class="bant">Kredi yetmedi, oranı çekilemeyen ligler: ${esc(veri.kredi_yetmedi.join(', '))}.</div>`;
+           if(tur==='bugun'&&veri.bugun===BUGUN&&veri.oransiz_ligler?.length)h+=`<div class="bant">Oranı bulunamayan maçlar: ${esc(veri.oransiz_ligler.join(', '))}${/^sadece/.test(veri.oran_kaynagi||'')?'. Sadece ücretsiz seçildi; bu maçlar için Run workflow\'da oran kaynağını "otomatik" seç':''}.</div>`;
+           const bek=maclar.filter(m=>{const x=(SIMDI-new Date(m.baslama))/36e5;return!m.sonuc&&!m.canli?.iptal&&x>=2.25&&x<72}).length;
+           if(bek)h+=`<div class="bant">${bek} maçın sonucu henüz yok. Sonuçlar 15 dakikada bir kendiliğinden işlenir; ertelenen maçınki gelmez.</div>`;
+           gunV={D,tur,maclar,fikstur,kuponlar,ham:v.maclar};
+           h+=filtreler(maclar,fikstur)+kuponHtml()+`<div id="gunIcerik">${gunIcerik()}</div>`;
+           $('icerik').innerHTML=h;
+          }
+          function gecmisCiz(){
+           gunV=null;
+           const T=idx?.toplam,gunler=idx?.gunler||[];
+           let h='<h2>Geçmiş</h2><p class="alt-baslik">Tüm kayıtlı günlerin karnesi. Testte beklenen: tercih %60, 2\'lik kupon %35, 3\'lük kupon %24, MS %51, tahmin skoru %13.</p>';
+           if(T&&T.sonuclanan){const c=(ad,a,b)=>`<div><dt>${ad}</dt><dd class="fig-n">${b?`${a}/${b}`:'–'}${b?`<small>${yz(a,b)}</small>`:''}</dd></div>`;
+            h+=`<dl class="fig">${c('Tercih',T.tercih?.tuttu,T.tercih?.mac)}${c("2'lik kupon",T.kuponlar?.['2']?.tuttu,T.kuponlar?.['2']?.gun)}${c("3'lük kupon",T.kuponlar?.['3']?.tuttu,T.kuponlar?.['3']?.gun)}${c('MS',T.ms?.tuttu,T.ms?.mac)}</dl>`}
+           if(!gunler.length)return $('icerik').innerHTML=h+'<p class="mute">Henüz kayıt yok. Her veri çekişte tahminler güne göre burada birikir.</p>';
+           const oran=(a,b)=>b?`<span class="gecmis-bar" style="width:${Math.round(a/b*24)}px"></span>${a}/${b}`:'–';
+           h+=`<div class="tablo gecmis-tablo"><table><thead><tr><th>Gün</th><th class="r">Tercih</th><th class="r">2'lik</th><th class="r">3'lük</th><th class="r">MS</th><th class="r">Skor</th></tr></thead><tbody>${gunler.map(g=>{const ki=a=>{const k=g.kuponlar?.[a];return k?(k.tuttu===true?'<span class="ok">✓</span>':k.tuttu===false?'<span class="no">✗</span>':'<span class="mute">…</span>'):'<span class="mute">–</span>'};return`<tr><td class="nw"><a href="#gun-${esc(g.tarih)}"><b>${esc(fKisa.format(tarihUTC(g.tarih)))}</b></a><span class="alt">${g.tarih===BUGUN?'bugün':g.tarih===gunEkle(BUGUN,1)?'yarın':esc(fHaftagun.format(tarihUTC(g.tarih)))}, ${g.mac} maç</span></td><td class="r num">${oran(g.tercih?.tuttu,g.tercih?.mac)}</td><td class="r">${ki('2')}</td><td class="r">${ki('3')}</td><td class="r num">${g.ms?.mac?`${g.ms.tuttu}/${g.ms.mac}`:'–'}</td><td class="r num">${g.sonuclanan?`${g.tuttu}/${g.sonuclanan}`:'–'}</td></tr>`}).join('')}</tbody></table></div>`;
+           $('icerik').innerHTML=h;
+          }
+          async function yenidenCiz(){
+           const acik=[...document.querySelectorAll('article.mac details.ay[open]')].map(d=>d.closest('article').id),y=scrollY,r=rota();
+           if(r.s==='gecmis')return;
+           await gunCiz(r.s==='dun'?gunEkle(BUGUN,-1):r.s==='yarin'?gunEkle(BUGUN,1):r.s==='gun'?r.D:BUGUN,r.s,sayac);
+           for(const id of acik)document.querySelector(`#${CSS.escape(id)} details.ay`)?.setAttribute('open','');
+           scrollTo(0,y)}
+          const ymd=d=>d.toISOString().slice(0,10).replace(/-/g,'');
+          async function canliCek(){
+           clearTimeout(canliTimer);canliTimer=null;
+           if(!veri||canliHata>=3||document.hidden||(TEST&&!veri.canli_ornek))return;
+           if(!SAAT_SABIT)SIMDI=new Date();
+           const ESPN=veri.espn||ESPN_YEDEK,ham=gunV?.ham||[];
+           const ms=ham.filter(m=>!m.sonuc&&ESPN[m.lig]&&new Date(m.baslama)<=+SIMDI+5*6e4&&SIMDI-new Date(m.baslama)<3*864e5);
+           const ligler=[...new Set(ms.map(m=>m.lig))];
+           if(ligler.length){
+            const t=ms.map(m=>+new Date(m.baslama)),g1=ymd(new Date(Math.min(...t)-864e5)),g2=ymd(new Date(Math.max(...t)));
+            const cev=await Promise.all(ligler.map(l=>TEST?Promise.resolve(veri.canli_ornek[ESPN[l]]||null):
+             fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/${ESPN[l]}/scoreboard?dates=${g1}-${g2}&limit=300`,{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>undefined)));
+            if(cev.every(x=>x===undefined))canliHata++;else canliHata=0;
+            ligler.forEach((l,i)=>{const o=espnCoz(cev[i]);for(const m of ms)if(m.lig===l){const e=espnEsle(m,o);if(e)CANLI.set(m.id,e)}});
+            canliZaman=TEST?SIMDI:new Date();
+            await yenidenCiz();
+           }
+           if(TEST)return;
+           const bekleyen=ham.filter(m=>!m.sonuc&&!CANLI.get(m.id)?.bitti&&ESPN[m.lig]&&SIMDI-new Date(m.baslama)<3*36e5);
+           const simdi=bekleyen.some(m=>new Date(m.baslama)<=+SIMDI+5*6e4);
+           const sonraki=bekleyen.map(m=>new Date(m.baslama)-SIMDI-5*6e4).filter(x=>x>0);
+           const bekle=simdi?6e4:sonraki.length?Math.min(30*6e4,Math.max(6e4,Math.min(...sonraki))):0;
+           if(bekle)canliTimer=setTimeout(canliCek,bekle);
+          }
+          document.addEventListener('visibilitychange',()=>{if(!document.hidden)canliCek()});
+          function rota(){const h=decodeURIComponent(location.hash.slice(1));if(/^gun-\d{4}-\d\d-\d\d$/.test(h))return{s:'gun',D:h.slice(4)};return{s:['dun','yarin','gecmis'].includes(h)?h:'bugun'}}
+          async function ciz(){
+           const r=rota(),tok=++sayac;
+           clearTimeout(canliTimer);
+           document.querySelectorAll('.sekme button').forEach(b=>b.setAttribute('aria-selected',String(b.dataset.s===(r.s==='gun'?'gecmis':r.s))));
+           if(r.s==='gecmis')return gecmisCiz();
+           await gunCiz(r.s==='dun'?gunEkle(BUGUN,-1):r.s==='yarin'?gunEkle(BUGUN,1):r.s==='gun'?r.D:BUGUN,r.s,tok);
+           if(tok===sayac)canliCek();
+          }
+          document.querySelectorAll('.sekme button').forEach(b=>b.addEventListener('click',()=>{const s=b.dataset.s;if(s==='bugun'){history.replaceState(null,'',location.pathname+location.search);ciz()}else location.hash=s;window.scrollTo(0,0)}));
+          addEventListener('hashchange',()=>{ciz();window.scrollTo(0,0)});
+          $('icerik').addEventListener('click',e=>{
+           const git=e.target.closest('[data-git]');
+           if(git){const k=document.getElementById('m-'+git.dataset.git);if(k)k.scrollIntoView({block:'start',behavior:'smooth'});return}
+           const c=e.target.closest('.durum button');
+           if(c&&gunV){DURUM=c.dataset.durum;yaz('skor_durum',DURUM);$('gunIcerik').innerHTML=gunIcerik();return}
+          });
+          document.addEventListener('change',e=>{
+           const s=e.target.closest('#ligSec');if(!s||!gunV)return;
+           LIG=s.value;yaz('skor_lig',LIG);$('gunIcerik').innerHTML=gunIcerik();
+          });
+          (async()=>{
+           [veri,idx]=await Promise.all([J('tahminler.json'),J('gunluk/index.json')]);
+           if(!veri){$('meta').textContent='Tahmin dosyası yüklenemedi.';$('icerik').innerHTML='';return}
+
+           const test=TEST=veri.kalan_kredi==='test';
+           SIMDI=test?new Date(veri.guncelleme):new Date();BUGUN=test?veri.bugun:gunStr(SIMDI);SAAT_SABIT=test;
+           const q=new URLSearchParams(location.search),z=q.get('bugun'),zs=q.get('simdi');
+           if(/^\d{4}-\d\d-\d\d$/.test(z||'')){BUGUN=z;SIMDI=new Date(z+'T09:00:00Z');SAAT_SABIT=true}
+           if(zs&&!isNaN(new Date(zs))){SIMDI=new Date(zs);BUGUN=gunStr(SIMDI);SAAT_SABIT=true}
+           $('meta').textContent=(test?(veri.onizleme_notu||'Örnek veri: görünüm testi')+'. ':'')+`Son veri ${fZaman.format(new Date(veri.guncelleme))}`+
+            (veri.harcanan_kredi!=null?`, ${veri.harcanan_kredi} kredi harcandı`:'')+(veri.kalan_kredi!=null&&!test?`, ${veri.kalan_kredi} kredi kaldı`:'')+
+            (veri.oran_kaynak_sayi&&Object.keys(veri.oran_kaynak_sayi).length?`. Oranlar: ${Object.entries(veri.oran_kaynak_sayi).map(([k,n])=>k+' '+n).join(', ')}`:'')+
+            (veri.sonuc_kontrol&&veri.sonuc_kontrol!==veri.guncelleme?`. Sonuçlar ${fZaman.format(new Date(veri.sonuc_kontrol))}`:'')+'.';
+           if(veri.calistir_url){$('cek').href=veri.calistir_url;$('cek').hidden=false}
+           ciz();
+          })();
+          }
+          </script>
+          </body>
+          </html>
+          HTMLEOF
+
+      - name: Oranları çek, tahmin üret, sonuçları işle (sonuç modunda sadece sonuçlar)
+        shell: bash
+        run: python tahmin_uret.py | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+          GECMIS: gecmis
+          GUNLUK: gunluk
+          KAPSAM: ${{ github.event_name == 'schedule' && 'sadece sonuçlar (ücretsiz)' || inputs.kapsam }}
+          LIGLER_SECIM: ${{ inputs.ligler }}
+          ORAN_KAYNAGI: ${{ inputs.oran_kaynagi }}
+          FIKSTUR: fikstur.csv
+          ONCEKI: onceki.json
+
+      - name: Günlük kaydı depoya yaz (gunluk/)
+        id: kayit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add gunluk
+          if git diff --cached --quiet; then
+            echo "Kayıtta değişiklik yok"
+            echo "degisti=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "degisti=true" >> "$GITHUB_OUTPUT"
+            if [ "$SONUC_MODU" = "true" ]; then t="Sonuç kaydı"; else t="Tahmin kaydı"; fi
+            git commit -q -m "$t $(TZ=Europe/Istanbul date '+%Y-%m-%d %H:%M')"
+            git push origin "HEAD:$GITHUB_REF_NAME" || { git pull -q --rebase origin "$GITHUB_REF_NAME" && git push origin "HEAD:$GITHUB_REF_NAME"; }
+          fi
+
+      - uses: actions/upload-pages-artifact@v3
+        if: env.SONUC_MODU != 'true' || steps.kayit.outputs.degisti == 'true'
+        with:
+          path: site
+      - id: deploy
+        if: env.SONUC_MODU != 'true' || steps.kayit.outputs.degisti == 'true'
+        continue-on-error: true     # GitHub'ın anlık aksaklığında (ör. "No artifacts named github-pages") iş düşmesin: bir kez daha denenir
+        uses: actions/deploy-pages@v4
+      - name: Yayın olmadı, 30 saniye sonra yeniden denenecek
+        if: steps.deploy.outcome == 'failure'
+        run: sleep 30
+      - id: deploy2
+        if: steps.deploy.outcome == 'failure'
+        uses: actions/deploy-pages@v4
