@@ -1,4 +1,56 @@
 {
+ "kupa_tarama": {
+  "aktif": {},
+  "anahtar": "2026-12-15",
+  "bulunan": {
+   "soccer_england_efl_cup": [
+    21,
+    0,
+    8
+   ],
+   "soccer_fa_cup": [
+    19,
+    0,
+    63
+   ],
+   "soccer_france_coupe_de_france": [
+    335,
+    0,
+    63
+   ],
+   "soccer_germany_dfb_pokal": [
+    217,
+    0,
+    7
+   ],
+   "soccer_italy_coppa_italia": [
+    328,
+    0,
+    14
+   ],
+   "soccer_netherlands_knvb_beker": [
+    330,
+    0,
+    19
+   ],
+   "soccer_portugal_taca": [
+    336,
+    0,
+    8
+   ],
+   "soccer_spain_copa_del_rey": [
+    329,
+    0,
+    33
+   ],
+   "soccer_turkey_cup": [
+    96,
+    0,
+    16
+   ]
+  },
+  "zaman": "2026-12-15T12:08:25Z"
+ },
  "takimlar": {
   "1": "Queens Park Rangers",
   "11": "Coventry City",
