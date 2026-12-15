@@ -15,15 +15,19 @@
    "soccer_turkey_cup",
    "soccer_england_efl_cup",
    "soccer_spain_copa_del_rey",
-   "soccer_italy_coppa_italia"
+   "soccer_italy_coppa_italia",
+   "soccer_netherlands_knvb_beker",
+   "soccer_portugal_taca"
   ],
   "aktif": {
    "soccer_england_efl_cup": 21,
    "soccer_italy_coppa_italia": 328,
+   "soccer_netherlands_knvb_beker": 330,
+   "soccer_portugal_taca": 336,
    "soccer_spain_copa_del_rey": 329,
    "soccer_turkey_cup": 96
   },
-  "zaman": "2026-12-15T19:56:27Z"
+  "zaman": "2026-12-15T21:08:16Z"
  },
  "takimlar": {
   "1": "Queens Park Rangers",
@@ -79,6 +83,7 @@
   "216190": "CF Rayo Majadahonda",
   "22": "Bradford City FC",
   "225940": "Amed Sportif Faaliyetler",
+  "226210": "SC Vianense",
   "233162": "Quevilly-Rouen Metropole",
   "234888": "FC Annecy",
   "23959": "Fleetwood Town",
@@ -101,6 +106,7 @@
   "2532": "Energie Cottbus",
   "2534": "Werder Bremen",
   "2538": "SC Freiburg",
+  "25383": "GVVV Veenendaal",
   "2540": "Arminia Bielefeld",
   "2541": "Hannover 96",
   "2542": "VfL Bochum",
@@ -208,6 +214,7 @@
   "2953": "Ajax Amsterdam",
   "2955": "FC Twente Enschede",
   "2957": "Fortuna Sittard",
+  "2958": "Vitesse Arnhem",
   "2959": "Feyenoord Rotterdam",
   "2960": "Sparta Rotterdam",
   "2961": "Willem II Tilburg",
@@ -252,9 +259,12 @@
   "34": "Leeds United",
   "34746": "Saint-Pryve Saint-Hilaire FC",
   "35": "Manchester United",
+  "35040": "Hoek",
   "35056": "Football Bourg-En-Bresse Peronnas 01",
   "35064": "Epinal",
   "35092": "CD Mirandes",
+  "35174": "Lusitania FC Lourosa",
+  "35177": "Atletico Clube de Portugal",
   "36": "Middlesbrough FC",
   "36360": "RB Leipzig",
   "36365": "Casa Pia Lisbon",
@@ -262,6 +272,7 @@
   "368874": "Arosa SC",
   "37": "West Ham United",
   "38": "Chelsea FC",
+  "38744": "CD Mafra",
   "39": "Newcastle United",
   "39126": "FC Versailles 78",
   "39127": "St Ouen Aumone",
