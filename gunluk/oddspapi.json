@@ -1,65 +1,29 @@
 {
+ "kupa_id": {
+  "soccer_england_efl_cup": 21,
+  "soccer_fa_cup": 19,
+  "soccer_france_coupe_de_france": 335,
+  "soccer_germany_dfb_pokal": 217,
+  "soccer_italy_coppa_italia": 328,
+  "soccer_netherlands_knvb_beker": 330,
+  "soccer_portugal_taca": 336,
+  "soccer_spain_copa_del_rey": 329,
+  "soccer_turkey_cup": 96
+ },
  "kupa_tarama": {
+  "acik": [
+   "soccer_turkey_cup",
+   "soccer_england_efl_cup",
+   "soccer_spain_copa_del_rey",
+   "soccer_italy_coppa_italia"
+  ],
   "aktif": {
    "soccer_england_efl_cup": 21,
-   "soccer_fa_cup": 19,
-   "soccer_france_coupe_de_france": 335,
-   "soccer_germany_dfb_pokal": 217,
    "soccer_italy_coppa_italia": 328,
-   "soccer_netherlands_knvb_beker": 330,
-   "soccer_portugal_taca": 336,
    "soccer_spain_copa_del_rey": 329,
    "soccer_turkey_cup": 96
   },
-  "anahtar": "2026-12-15+",
-  "bulunan": {
-   "soccer_england_efl_cup": [
-    21,
-    0,
-    8
-   ],
-   "soccer_fa_cup": [
-    19,
-    0,
-    63
-   ],
-   "soccer_france_coupe_de_france": [
-    335,
-    0,
-    63
-   ],
-   "soccer_germany_dfb_pokal": [
-    217,
-    0,
-    7
-   ],
-   "soccer_italy_coppa_italia": [
-    328,
-    0,
-    14
-   ],
-   "soccer_netherlands_knvb_beker": [
-    330,
-    0,
-    19
-   ],
-   "soccer_portugal_taca": [
-    336,
-    0,
-    8
-   ],
-   "soccer_spain_copa_del_rey": [
-    329,
-    0,
-    33
-   ],
-   "soccer_turkey_cup": [
-    96,
-    0,
-    16
-   ]
-  },
-  "zaman": "2026-12-15T13:07:54Z"
+  "zaman": "2026-12-15T13:41:59Z"
  },
  "takimlar": {
   "1": "Queens Park Rangers",
