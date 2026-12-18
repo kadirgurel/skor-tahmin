@@ -12,12 +12,14 @@
  },
  "kupa_tarama": {
   "acik": [
-   "soccer_turkey_cup"
+   "soccer_turkey_cup",
+   "soccer_france_coupe_de_france"
   ],
   "aktif": {
+   "soccer_france_coupe_de_france": 335,
    "soccer_turkey_cup": 96
   },
-  "zaman": "2026-12-17T20:57:59Z"
+  "zaman": "2026-12-18T16:35:03Z"
  },
  "takimlar": {
   "1": "Queens Park Rangers",
@@ -254,6 +256,7 @@
   "31": "Leicester City",
   "32": "Ipswich Town",
   "32495": "US Pays de Saint Omer",
+  "32498": "Lannion FC",
   "33": "Tottenham Hotspur",
   "33779": "Granada CF",
   "34": "Leeds United",
