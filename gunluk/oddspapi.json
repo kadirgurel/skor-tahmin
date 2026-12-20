@@ -12,14 +12,12 @@
  },
  "kupa_tarama": {
   "acik": [
-   "soccer_turkey_cup",
-   "soccer_france_coupe_de_france"
+   "soccer_turkey_cup"
   ],
   "aktif": {
-   "soccer_france_coupe_de_france": 335,
    "soccer_turkey_cup": 96
   },
-  "zaman": "2026-12-20T17:36:29Z"
+  "zaman": "2026-12-20T21:05:11Z"
  },
  "takimlar": {
   "1": "Queens Park Rangers",
