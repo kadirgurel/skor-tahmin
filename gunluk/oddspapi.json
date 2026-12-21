@@ -17,12 +17,13 @@
   "aktif": {
    "soccer_turkey_cup": 96
   },
-  "zaman": "2026-12-21T19:31:22Z"
+  "zaman": "2026-12-21T20:44:55Z"
  },
  "takimlar": {
   "1": "Queens Park Rangers",
   "10": "Stockport County FC",
   "1033891": "Reus FC Reddis",
+  "1037357": "Adana 01 FK",
   "1069894": "Castanet US",
   "11": "Coventry City",
   "12": "Sheffield Wednesday",
@@ -246,6 +247,7 @@
   "3052": "Fenerbahce Istanbul",
   "3053": "Samsunspor",
   "3054": "Goztepe Izmir",
+  "3055": "Bursaspor",
   "3061": "Galatasaray Istanbul",
   "3064": "Caykur Rizespor",
   "3065": "Kocaelispor",
@@ -297,6 +299,7 @@
   "48": "Everton FC",
   "49": "Wigan Athletic",
   "49531": "FC Famalicao",
+  "498464": "Erzincan Futbol Yatirimlari AS",
   "5": "Bolton Wanderers",
   "50": "Brentford FC",
   "5061": "Valenciennes FC",
@@ -306,6 +309,7 @@
   "5324": "Juve Stabia",
   "54": "Peterborough United",
   "55603": "Erzurumspor FK",
+  "55625": "Umraniyespor",
   "56": "Notts County",
   "58": "Bristol City",
   "5885": "1. FC Heidenheim",
@@ -320,6 +324,7 @@
   "61": "Cardiff City",
   "610334": "FC Andorra",
   "61612": "FC Chambly Oise",
+  "616704": "Malatya Yesilyurt Spor Kulubu",
   "62": "Wycombe Wanderers",
   "63": "Cambridge United",
   "6362": "Alanyaspor",
