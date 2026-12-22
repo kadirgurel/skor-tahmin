@@ -17,7 +17,7 @@
   "aktif": {
    "soccer_turkey_cup": 96
   },
-  "zaman": "2026-12-22T07:30:27Z"
+  "zaman": "2026-12-22T17:04:20Z"
  },
  "takimlar": {
   "1": "Queens Park Rangers",
@@ -26,6 +26,7 @@
   "1037357": "Adana 01 FK",
   "1069894": "Castanet US",
   "11": "Coventry City",
+  "117190": "1461 Trabzon FK",
   "12": "Sheffield Wednesday",
   "125972": "CO Les Ulis",
   "1281499": "Riviera FC",
@@ -248,9 +249,11 @@
   "3053": "Samsunspor",
   "3054": "Goztepe Izmir",
   "3055": "Bursaspor",
+  "3056": "Antalyaspor",
   "3061": "Galatasaray Istanbul",
   "3064": "Caykur Rizespor",
   "3065": "Kocaelispor",
+  "3076": "Sivasspor",
   "3085": "Konyaspor",
   "3086": "Istanbul Basaksehir",
   "31": "Leicester City",
@@ -287,6 +290,7 @@
   "43": "Fulham FC",
   "43680": "Virtus Entella",
   "44": "Liverpool FC",
+  "44320": "Bandirmaspor",
   "4488": "Cadiz CF",
   "4492": "Racing Besancon",
   "4493": "FC Rouen",
@@ -299,6 +303,7 @@
   "48": "Everton FC",
   "49": "Wigan Athletic",
   "49531": "FC Famalicao",
+  "4954": "Fatih Karagumruk Istanbul",
   "498464": "Erzincan Futbol Yatirimlari AS",
   "5": "Bolton Wanderers",
   "50": "Brentford FC",
@@ -354,6 +359,7 @@
   "84": "Doncaster Rovers",
   "85311": "FC Limonest Dardilly Saint-Didier",
   "9": "Birmingham City",
+  "917495": "Mus 1984 Musspor",
   "92": "Lincoln City",
   "95": "Oxford United",
   "959587": "Tamponnaise",
