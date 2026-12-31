@@ -12,12 +12,14 @@
  },
  "kupa_tarama": {
   "acik": [
-   "soccer_turkey_cup"
+   "soccer_turkey_cup",
+   "soccer_portugal_taca"
   ],
   "aktif": {
+   "soccer_portugal_taca": 336,
    "soccer_turkey_cup": 96
   },
-  "zaman": "2026-12-30T20:01:25Z"
+  "zaman": "2026-12-31T07:54:14Z"
  },
  "takimlar": {
   "1": "Queens Park Rangers",
@@ -243,6 +245,7 @@
   "3013": "Nacional da Madeira",
   "3014": "Moreirense FC",
   "3022": "Academico de Viseu FC",
+  "3030": "FC Felgueiras 1932",
   "3036": "Rio Ave FC",
   "3050": "Besiktas Istanbul",
   "3051": "Trabzonspor",
