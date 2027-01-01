@@ -12,14 +12,12 @@
  },
  "kupa_tarama": {
   "acik": [
-   "soccer_turkey_cup",
-   "soccer_portugal_taca"
+   "soccer_turkey_cup"
   ],
   "aktif": {
-   "soccer_portugal_taca": 336,
    "soccer_turkey_cup": 96
   },
-  "zaman": "2027-01-01T20:33:59Z"
+  "zaman": "2027-01-01T20:40:24Z"
  },
  "takimlar": {
   "1": "Queens Park Rangers",
